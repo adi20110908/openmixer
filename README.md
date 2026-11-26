@@ -1,9 +1,16 @@
-# OpenMixer Potato x64 (v0.8)
+# OpenMixer Potato x64 (v0.9)
 ### Free, Open-Source Virtual Audio Mixer Console
 
 OpenMixer Potato is a standalone, single-file native Windows desktop virtual audio mixer (`OpenMixer.exe`) — completely free, open-source, independent from Voicemeeter, with zero paywalls, zero nag screens, and zero session timeouts.
 
 ---
+
+## What's New in v0.9
+
+1. **Fixed Window Drag Jump & Negative-Coordinate Multi-Monitor Positioning:**
+   - Fixed the Tcl/Tk `+{x}+{y}` geometry bug so dragging the Top Bar tracks the cursor 1:1 with zero jumping on both primary and left-hand (`x < 0`) monitors, restored exact saved positions across taskbar registration, made the full Top Bar background draggable, and centered FX/EQ/VBAN dialogs over the active monitor.
+2. **UI & Stability Refinements:**
+   - Fixed `SystemMonitorWidget` tooltip placement on negative-X monitors (and hides on drag), eliminated idle Cassette Deck redraws, fixed Virtual Strip EQ label startup colors, and made `openmixer_config.json` writes crash-safe/atomic.
 
 ## What's New in v0.8
 

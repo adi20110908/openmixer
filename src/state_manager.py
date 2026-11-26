@@ -177,9 +177,11 @@ class StateManager:
 
     def save_to_disk(self):
         data = self.to_dict()
+        tmp_path = f"{self.config_file}.tmp"
         try:
-            with open(self.config_file, "w", encoding="utf-8") as f:
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
+            os.replace(tmp_path, self.config_file)
         except Exception as e:
             print(f"[StateManager] Save error: {e}")
 
@@ -193,7 +195,7 @@ class StateManager:
                 if "ui_scale" in data:
                     try:
                         sc_v = float(data["ui_scale"])
-                        self.ui_scale = max(1.0, min(1.5, sc_v))
+                        self.ui_scale = max(0.85, min(1.5, sc_v))
                     except Exception:
                         self.ui_scale = DEFAULT_UI_SCALE
                 if "window_x" in data and data["window_x"] is not None:

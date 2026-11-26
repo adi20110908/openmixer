@@ -719,6 +719,7 @@ class CassetteDeckWidget(tk.Frame):
         self.on_toggle_mode = on_toggle_mode
         self._reel_angle = 0.0
         self._showing_media = False
+        self._last_render_sig = None
 
         bar_h = sc(26, scale)
         cv_h = height - bar_h
@@ -788,13 +789,22 @@ class CassetteDeckWidget(tk.Frame):
                        media_mode: bool = False, media_title: str = "",
                        media_artist: str = "", media_app: str = "",
                        media_playing: bool = False, media_dur_str: str = ""):
+        self._showing_media = media_mode and not recording
+        spinning = (media_playing if self._showing_media else playing) or recording
+        sig = (
+            filename, time_str, playing, recording, rec_bus_code,
+            round(float(progress), 3), bool(self._showing_media),
+            media_title, media_artist, media_app, bool(media_playing), media_dur_str,
+        )
+        if not spinning and sig == self._last_render_sig:
+            return
+        self._last_render_sig = sig
+
         self.cv.delete("all")
         w = int(self.cv["width"])
         h = int(self.cv["height"])
         k = self.scale
-        self._showing_media = media_mode and not recording
 
-        spinning = (media_playing if self._showing_media else playing) or recording
         if spinning:
             self._reel_angle = (self._reel_angle + 11.0) % 360.0
 
@@ -905,6 +915,7 @@ class SystemMonitorWidget(tk.Canvas):
 
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
+        self.bind("<Button-1>", self._on_press_hide)
         self.bind("<Destroy>", self._on_destroy)
         if self.on_right_click is not None:
             self.bind("<Button-3>", self.on_right_click)
@@ -1022,11 +1033,14 @@ class SystemMonitorWidget(tk.Canvas):
             lbl.pack(padx=1, pady=1)
             tx = int(self.winfo_rootx())
             ty = int(self.winfo_rooty() + self.winfo_height() + 4)
-            tw.geometry(f"{tx:+d}{ty:+d}")
+            tw.geometry(f"+{tx}+{ty}")
             self._tooltip_win = tw
             self._tooltip_lbl = lbl
         except Exception:
             self._hide_tooltip()
+
+    def _on_press_hide(self, _event=None):
+        self._hide_tooltip()
 
     def _on_leave(self, _event=None):
         self._hover = False

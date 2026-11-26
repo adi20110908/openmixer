@@ -138,6 +138,7 @@ class DesktopMixerApp:
         self.sys_mon = SystemMonitor()
         self._force_tape_mode = False
         self._dragging = False
+        self._has_user_dragged = False
         self._tick_after_id: Optional[str] = None
         self._last_sys_mon_draw = 0.0
         self.sys_monitor_widget: Optional[SystemMonitorWidget] = None
@@ -174,6 +175,7 @@ class DesktopMixerApp:
             mh = max(600, m_b - m_t)
             px = m_l + max(0, (mw - self.win_w) // 2)
             py = m_t + max(0, (mh - self.win_h) // 2 - self._s(8))
+        self._init_pos = (px, py)
         self.root.geometry(self._format_geom(self.win_w, self.win_h, px, py))
 
         ico = find_icon_path(app_dir)
@@ -223,7 +225,9 @@ class DesktopMixerApp:
 
     @staticmethod
     def _format_geom(w: int, h: int, x: int, y: int) -> str:
-        return f"{int(w)}x{int(h)}{int(x):+d}{int(y):+d}"
+        # Must always keep '+{x}+{y}' so Tcl treats negative coordinates as offsets
+        # from the virtual-screen left origin (e.g. '+-1700+110') rather than right edge.
+        return f"{int(w)}x{int(h)}+{int(x)}+{int(y)}"
 
     @staticmethod
     def _primary_monitor(monitors: List[Tuple[int, int, int, int, bool]]) -> Tuple[int, int, int, int, bool]:
@@ -341,7 +345,16 @@ class DesktopMixerApp:
             style = (style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
             ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
             self.root.withdraw()
-            self.root.after(10, self.root.deiconify)
+            self.root.after(10, self._finish_deiconify)
+        except Exception:
+            pass
+
+    def _finish_deiconify(self):
+        try:
+            self.root.deiconify()
+            if not self._has_user_dragged and hasattr(self, "_init_pos"):
+                px, py = self._init_pos
+                self.root.geometry(self._format_geom(self.win_w, self.win_h, px, py))
         except Exception:
             pass
 
@@ -354,13 +367,16 @@ class DesktopMixerApp:
 
     def _start_drag(self, event):
         self._dragging = True
+        self._has_user_dragged = True
         self._drag_off_x = event.x_root - self.root.winfo_x()
         self._drag_off_y = event.y_root - self.root.winfo_y()
 
     def _do_drag(self, event):
+        if not self._dragging:
+            return
         nx = int(event.x_root - self._drag_off_x)
         ny = int(event.y_root - self._drag_off_y)
-        self.root.geometry(f"{nx:+d}{ny:+d}")
+        self.root.geometry(f"+{nx}+{ny}")
 
     def _end_drag(self, _event=None):
         if self._dragging:
@@ -474,6 +490,9 @@ class DesktopMixerApp:
 
         logo = tk.Frame(top, bg=VM_BG_TOPBAR)
         logo.place(x=self._s(10), y=self._s(7))
+        logo.bind("<Button-1>", self._start_drag)
+        logo.bind("<B1-Motion>", self._do_drag)
+        logo.bind("<ButtonRelease-1>", self._end_drag)
         for w_item in (
             tk.Label(logo, text="OPEN", font=("Segoe UI", self._f(10), "bold"), bg="#d9532f", fg="#ffffff", padx=self._s(5), pady=self._s(1)),
             tk.Label(logo, text="MIXER", font=("Segoe UI", self._f(10), "bold"), bg=VM_BG_TOPBAR, fg="#e4eef7", padx=self._s(3)),
@@ -534,9 +553,16 @@ class DesktopMixerApp:
         hw_info = tk.Frame(top, bg=VM_BG_TOPBAR, width=self._s(200), height=self._s(50))
         hw_info.place(x=self._s(954), y=self._s(2))
         hw_info.pack_propagate(False)
+        hw_info.bind("<Button-1>", self._start_drag)
+        hw_info.bind("<B1-Motion>", self._do_drag)
+        hw_info.bind("<ButtonRelease-1>", self._end_drag)
 
-        tk.Label(hw_info, text="HARDWARE OUT   48kHz | 256", font=("Segoe UI", self._f(7), "bold"),
-                 fg="#9cb4cc", bg=VM_BG_TOPBAR, anchor="w").place(x=self._s(2), y=1)
+        lbl_hw_hdr = tk.Label(hw_info, text="HARDWARE OUT   48kHz | 256", font=("Segoe UI", self._f(7), "bold"),
+                              fg="#9cb4cc", bg=VM_BG_TOPBAR, anchor="w")
+        lbl_hw_hdr.place(x=self._s(2), y=1)
+        lbl_hw_hdr.bind("<Button-1>", self._start_drag)
+        lbl_hw_hdr.bind("<B1-Motion>", self._do_drag)
+        lbl_hw_hdr.bind("<ButtonRelease-1>", self._end_drag)
         for b_idx in range(3):
             lbl = tk.Label(hw_info, text=f"A{b_idx+1}: ---", font=("Segoe UI", self._f(6)),
                            fg=VM_TEXT_DIM, bg=VM_BG_TOPBAR, anchor="w", cursor="hand2")
@@ -809,12 +835,15 @@ class DesktopMixerApp:
                           bipolar=True, bg=bg_v, show_value=False, scale=k)
         k_hi.place(x=self._s(8), y=1)
         tk.Label(eq_box, text="Treble", font=("Segoe UI", self._f(6)), fg=VM_TEXT_DIM, bg=bg_v).place(x=self._s(44), y=0)
+        def _eq_col(val: float) -> str:
+            return VM_CORAL if val > 0.1 else (VM_CYAN if val < -0.1 else "#a4bad0")
+
         lbl_hi_val = tk.Label(eq_box, text=f"{s.eq_high_db:.1f}", font=("Segoe UI", self._f(7), "bold"),
-                              fg="#a4bad0", bg=bg_v)
+                              fg=_eq_col(s.eq_high_db), bg=bg_v)
         lbl_hi_val.place(x=self._s(44), y=self._s(11))
 
         lbl_mid_val = tk.Label(eq_box, text=f"{s.eq_mid_db:.1f}", font=("Segoe UI", self._f(7), "bold"),
-                               fg="#a4bad0", bg=bg_v)
+                               fg=_eq_col(s.eq_mid_db), bg=bg_v)
         lbl_mid_val.place(x=self._s(12), y=self._s(39))
         k_mid = RotaryKnob(eq_box, knob_29, -12.0, 12.0, s.eq_mid_db,
                            lambda v, idx=s_idx: self._on_virt_eq(idx, "eq_mid_db", v),
@@ -826,7 +855,7 @@ class DesktopMixerApp:
                           bipolar=True, bg=bg_v, show_value=False, scale=k)
         k_lo.place(x=self._s(8), y=self._s(64))
         lbl_lo_val = tk.Label(eq_box, text=f"{s.eq_low_db:.1f}", font=("Segoe UI", self._f(7), "bold"),
-                              fg=VM_CORAL if s.eq_low_db > 0.1 else "#a4bad0", bg=bg_v)
+                              fg=_eq_col(s.eq_low_db), bg=bg_v)
         lbl_lo_val.place(x=self._s(44), y=self._s(64))
         tk.Label(eq_box, text="Bass", font=("Segoe UI", self._f(6)), fg=VM_TEXT_DIM, bg=bg_v).place(x=self._s(44), y=self._s(78))
 
@@ -1553,13 +1582,23 @@ class DesktopMixerApp:
     # =====================================================================
     # POPUP SETTINGS DIALOGS
     # =====================================================================
+    def _center_dialog_over_root(self, dlg: tk.Toplevel, w: int, h: int):
+        monitors = get_all_monitor_work_areas(self.root)
+        cx = self.root.winfo_x() + self.win_w // 2
+        cy = self.root.winfo_y() + self.win_h // 2
+        mon = self._find_monitor_for_point(cx, cy, monitors)
+        ml, mt, mr, mb, _ = mon
+        dx = max(ml, min(cx - w // 2, mr - w))
+        dy = max(mt, min(cy - h // 2, mb - h))
+        dlg.geometry(self._format_geom(w, h, dx, dy))
+
     def _open_eq6_dialog(self, is_bus: bool, idx: int):
         target = self.state_mgr.buses[idx] if is_bus else self.state_mgr.strips[idx]
         title = f"Bus {target.code} ({target.label}) — 6-Band EQ" if is_bus else f"{target.name} — 6-Band EQ"
 
         dlg = tk.Toplevel(self.root)
         dlg.title(title)
-        dlg.geometry(f"{self._s(410)}x{self._s(290)}")
+        self._center_dialog_over_root(dlg, self._s(410), self._s(290))
         dlg.resizable(False, False)
         dlg.configure(bg=VM_BG_PANEL)
         dlg.transient(self.root)
@@ -1619,7 +1658,7 @@ class DesktopMixerApp:
         fx = self.state_mgr.fx
         dlg = tk.Toplevel(self.root)
         dlg.title("Special FX — Reverb & Delay Settings")
-        dlg.geometry(f"{self._s(330)}x{self._s(270)}")
+        self._center_dialog_over_root(dlg, self._s(330), self._s(270))
         dlg.resizable(False, False)
         dlg.configure(bg=VM_BG_PANEL)
         dlg.transient(self.root)
@@ -1658,7 +1697,7 @@ class DesktopMixerApp:
         fx = self.state_mgr.fx
         dlg = tk.Toplevel(self.root)
         dlg.title("VBAN UDP Audio Streamer")
-        dlg.geometry(f"{self._s(320)}x{self._s(230)}")
+        self._center_dialog_over_root(dlg, self._s(320), self._s(230))
         dlg.resizable(False, False)
         dlg.configure(bg=VM_BG_PANEL)
         dlg.transient(self.root)

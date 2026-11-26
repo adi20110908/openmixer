@@ -1,5 +1,15 @@
 # OpenMixer Potato — Changelog
 
+## v0.9 (2026-11-26)
+- **Fixed Multi-Monitor Top-Bar Drag Jump & Negative-X Position Restoration (`src/desktop_gui.py`):**
+  - Corrected Tcl/Tk geometry formatting from `{x:+d}{y:+d}` (which Tcl interprets `-X` as distance from the right screen edge, causing the window to teleport/jump when grabbed or restored on left negative-X monitors) to `+{x}+{y}`, plus added a `_dragging` state guard in `_do_drag`, preserved startup position across `_register_taskbar_style`, and bound drag events across the entire non-button Top Bar (`logo` frame, `hw_info`, and `HARDWARE OUT` header).
+- **Additional Bugfixes Found During Codebase Audit:**
+  - Fixed `SystemMonitorWidget` hover tooltip negative-X monitor positioning (`+{tx}+{ty}`) and auto-hid the tooltip when starting a window drag (`src/widgets.py`).
+  - Centered EQ6, Special FX, and VBAN modal dialogs over the active OpenMixer window & monitor instead of letting Windows spawn them off-monitor (`src/desktop_gui.py`).
+  - Fixed Virtual Strip initial Treble/Mid/Bass EQ readout label colors on startup (`src/desktop_gui.py`).
+  - Eliminated unnecessary 35 FPS Cassette Deck canvas redraws when idle/paused (`src/widgets.py`).
+  - Hardened `openmixer_config.json` writes with atomic temp-file replacement (`os.replace`) and unified `ui_scale` lower bound (`0.85`..`1.50`) (`src/state_manager.py`).
+
 ## v0.8 (2026-11-26)
 - **Fixed Live Media Playback Timer (`00:00 ↔ 00:01` / Pause-Resume Jump):**
   - Updated `src/media_controller.py` to anchor Windows SMTC `tl.position` against `tl.last_updated_time` (UTC) and `pb.playback_rate` (plus monotonic fallback when `last_updated_time` is unset) so elapsed track seconds count smoothly without resetting every poll cycle.
