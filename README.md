@@ -1,9 +1,18 @@
-# OpenMixer Potato x64 (v0.7)
+# OpenMixer Potato x64 (v0.8)
 ### Free, Open-Source Virtual Audio Mixer Console
 
 OpenMixer Potato is a standalone, single-file native Windows desktop virtual audio mixer (`OpenMixer.exe`) — completely free, open-source, independent from Voicemeeter, with zero paywalls, zero nag screens, and zero session timeouts.
 
 ---
+
+## What's New in v0.8
+
+1. **Smooth Live Media Timer (SMTC Timeline Anchoring):**
+   - Fixed the Windows SMTC position snapshot bug so Spotify, Opera, Chrome, Edge, and VLC elapsed playback timers count smoothly every second through the Cassette Deck.
+2. **Multi-Monitor Window Position Memory:**
+   - Remembers both window coordinates (`window_x`, `window_y`) and which display the console was placed on (including negative-coordinate secondary monitors) across restarts and resolution switches.
+3. **Toggleable Top-Bar System Monitor (`CPU · RAM · DISK · GPU · NET`):**
+   - Compact Xubuntu-style vertical bar monitor inline in the Top Bar showing CPU, RAM, combined all-disk I/O (`DISK`), NVIDIA GPU utilization (`GPU`), and combined network throughput (`NET`), toggleable from **`Menu → Show System Monitor`**.
 
 ## What's New in v0.7
 

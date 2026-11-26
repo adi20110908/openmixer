@@ -1,5 +1,13 @@
 # OpenMixer Potato — Changelog
 
+## v0.8 (2026-11-26)
+- **Fixed Live Media Playback Timer (`00:00 ↔ 00:01` / Pause-Resume Jump):**
+  - Updated `src/media_controller.py` to anchor Windows SMTC `tl.position` against `tl.last_updated_time` (UTC) and `pb.playback_rate` (plus monotonic fallback when `last_updated_time` is unset) so elapsed track seconds count smoothly without resetting every poll cycle.
+- **Exact Multi-Monitor Window Position Memory:**
+  - Persists `(window_x, window_y)` in `openmixer_config.json` across restarts and drags, supporting multi-monitor topologies including negative-coordinate monitors (e.g. left secondary monitor `x < 0`), while keeping window scaling/resizing anchored on the active monitor.
+- **Toggleable Top-Bar Mini System Monitor (`CPU · RAM · DISK · GPU · NET`):**
+  - Added a compact Xubuntu-panel-style System Monitor widget in the Top Bar (`CPU`, `RAM`, combined all-disk `DISK`, `GPU`, `NET` vertical rounded bars with live hover readout) and **`Show System Monitor`** toggle in **`Menu`**, collected natively via `psutil` + `nvml.dll` with zero subprocess overhead.
+
 ## v0.7 (2026-11-26)
 - **Larger Default Console UI & Live Resolution Presets Menu (`Window Size / Resolution`):**
   - Proportionally scaled all chassis panels, faders, rotary knobs, IntelliPan pads, Surround Panners, per-app volume sliders, and the Cassette Deck (`DEFAULT_UI_SCALE = 1.15` → **1480 × 768** default) for crisp readability.

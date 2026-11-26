@@ -128,6 +128,9 @@ class StateManager:
         self.config_file = config_file
         self.lock = threading.Lock()
         self.ui_scale: float = DEFAULT_UI_SCALE
+        self.window_x: Optional[int] = None
+        self.window_y: Optional[int] = None
+        self.show_sys_monitor: bool = True
         self.strips: List[StripState] = []
         self.buses: List[BusState] = []
         self.fx = GlobalFxState()
@@ -164,6 +167,9 @@ class StateManager:
                 "version": 2,
                 "app_version": APP_VERSION,
                 "ui_scale": round(float(self.ui_scale), 2),
+                "window_x": self.window_x,
+                "window_y": self.window_y,
+                "show_sys_monitor": bool(self.show_sys_monitor),
                 "strips": [asdict(s) for s in self.strips],
                 "buses": [asdict(b) for b in self.buses],
                 "fx": asdict(self.fx),
@@ -190,6 +196,18 @@ class StateManager:
                         self.ui_scale = max(1.0, min(1.5, sc_v))
                     except Exception:
                         self.ui_scale = DEFAULT_UI_SCALE
+                if "window_x" in data and data["window_x"] is not None:
+                    try:
+                        self.window_x = int(data["window_x"])
+                    except Exception:
+                        self.window_x = None
+                if "window_y" in data and data["window_y"] is not None:
+                    try:
+                        self.window_y = int(data["window_y"])
+                    except Exception:
+                        self.window_y = None
+                if "show_sys_monitor" in data:
+                    self.show_sys_monitor = bool(data["show_sys_monitor"])
                 for sd in data.get("strips", []):
                     idx = sd.get("id")
                     if idx is not None and 0 <= idx < TOTAL_STRIPS:

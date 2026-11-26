@@ -874,3 +874,173 @@ class CassetteDeckWidget(tk.Frame):
         else:
             play_btn.set_state(active=playing, text="▶")
         self.transport_btns["●"].set_state(active=recording)
+
+
+class SystemMonitorWidget(tk.Canvas):
+    """
+    Compact Xubuntu-panel-style mini system monitor pill for the Top Bar:
+    CPU (blue) | RAM (green) | DISK all-combined (amber) | GPU (purple) | NET (cyan).
+    """
+    METRICS_SPEC = (
+        ("cpu_pct",  "CPU",  "#2589f5"),
+        ("ram_pct",  "RAM",  "#2bd67b"),
+        ("disk_pct", "DISK", "#f59e0b"),
+        ("gpu_pct",  "GPU",  "#a855f7"),
+        ("net_pct",  "NET",  "#22d3ee"),
+    )
+
+    def __init__(self, parent, width: int, height: int, bg: str = VM_BG_TOPBAR,
+                 scale: float = 1.0, on_right_click: Optional[Callable] = None):
+        super().__init__(parent, width=width, height=height, bg=bg, highlightthickness=0, bd=0)
+        self.w = width
+        self.h = height
+        self.k = scale
+        self.on_right_click = on_right_click
+
+        self._last_sig = None
+        self._last_metrics = None
+        self._tooltip_win: Optional[tk.Toplevel] = None
+        self._tooltip_lbl: Optional[tk.Label] = None
+        self._hover = False
+
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Destroy>", self._on_destroy)
+        if self.on_right_click is not None:
+            self.bind("<Button-3>", self.on_right_click)
+
+        self._draw(0.0, 0.0, 0.0, 0.0, 0.0)
+
+    def update_metrics(self, m):
+        self._last_metrics = m
+        vals = tuple(max(0.0, min(100.0, float(getattr(m, key, 0.0)))) for key, _, _ in self.METRICS_SPEC)
+        sig = tuple(int(round(v)) for v in vals)
+        if sig != self._last_sig:
+            self._last_sig = sig
+            self._draw(*vals)
+        if self._hover and self._tooltip_lbl is not None:
+            self._refresh_tooltip_text()
+
+    def _draw(self, *vals: float):
+        self.delete("all")
+        k = self.k
+        w, h = self.w, self.h
+
+        # Sleek dark pill enclosure blending seamlessly with VM_BG_TOPBAR
+        draw_rounded_rect(self, 1, 1, w - 2, h - 2, sc(5, k), fill="#1d2834", outline="#34485c", width=1)
+
+        pad_x = sc(8, k)
+        inner_w = max(1, w - 2 * pad_x)
+        n = len(self.METRICS_SPEC)
+        cell_w = inner_w / n
+
+        bar_w = max(sc(9, k), int(round(sc(11, k))))
+        bar_top = sc(5, k)
+        bar_bot = h - sc(5, k)
+        bar_h = max(sc(14, k), bar_bot - bar_top)
+        bar_r = max(2, sc(3, k))
+
+        for idx, ((_, label, color), pct) in enumerate(zip(self.METRICS_SPEC, vals)):
+            cell_l = pad_x + idx * cell_w
+            cell_r = cell_l + cell_w
+            if idx > 0:
+                sep_x = int(round(cell_l))
+                self.create_line(sep_x, sc(7, k), sep_x, h - sc(7, k), fill="#293949")
+
+            # Layout inside cell: crisp uppercase label on the left, rounded vertical bar on the right
+            bar_x2 = cell_r - sc(5, k)
+            bar_x1 = bar_x2 - bar_w
+            lbl_x = bar_x1 - sc(5, k)
+
+            self.create_text(
+                lbl_x, h / 2.0, text=label, anchor="e",
+                fill="#d2e1ef", font=("Segoe UI", sf(8, k), "bold")
+            )
+
+            # Recessed well
+            draw_rounded_rect(
+                self, bar_x1, bar_top, bar_x2, bar_bot,
+                bar_r, fill="#0e151d", outline="#364a5e", width=1
+            )
+
+            # Vertical fill bar (bottom-to-top)
+            p = max(0.0, min(100.0, pct)) / 100.0
+            fill_h = (bar_h - 2) * p
+            if pct >= 1.0:
+                fill_h = max(2.0, fill_h)
+            if fill_h >= 1.0:
+                fy2 = bar_bot - 1
+                fy1 = max(bar_top + 1, fy2 - fill_h)
+                fx1 = bar_x1 + 1
+                fx2 = bar_x2 - 1
+                if (fy2 - fy1) >= max(4.0, bar_r * 1.4):
+                    draw_rounded_rect(self, fx1, fy1, fx2, fy2, max(1.5, bar_r - 1), fill=color, outline="")
+                else:
+                    self.create_rectangle(fx1, fy1, fx2, fy2, fill=color, outline="")
+
+    def _format_tooltip(self) -> str:
+        m = self._last_metrics
+        if m is None:
+            return "System Monitor (mintavétel…)"
+        if m.net_down_kbs >= 1024:
+            dn = f"{m.net_down_kbs / 1024.0:.1f} MB/s"
+        else:
+            dn = f"{m.net_down_kbs:.0f} KB/s"
+        if m.net_up_kbs >= 1024:
+            up = f"{m.net_up_kbs / 1024.0:.1f} MB/s"
+        else:
+            up = f"{m.net_up_kbs:.0f} KB/s"
+        gpu_txt = f"{m.gpu_pct:.0f}%" if m.gpu_available else "N/A"
+        return (
+            f"CPU {m.cpu_pct:.0f}%  ·  "
+            f"RAM {m.ram_pct:.0f}% ({m.ram_used_gb:.1f}/{m.ram_total_gb:.0f} GB)  ·  "
+            f"DISK {m.disk_mb_s:.1f} MB/s  ·  "
+            f"GPU {gpu_txt}  ·  "
+            f"NET ↓{dn} ↑{up}"
+        )
+
+    def _refresh_tooltip_text(self):
+        if self._tooltip_lbl is not None and self._tooltip_lbl.winfo_exists():
+            try:
+                self._tooltip_lbl.config(text=self._format_tooltip())
+            except Exception:
+                pass
+
+    def _on_enter(self, _event=None):
+        self._hover = True
+        self._hide_tooltip()
+        try:
+            tw = tk.Toplevel(self)
+            tw.wm_overrideredirect(True)
+            tw.attributes("-topmost", True)
+            tw.configure(bg="#364a5e")
+            lbl = tk.Label(
+                tw, text=self._format_tooltip(),
+                font=("Segoe UI", max(8, sf(8, self.k))),
+                fg="#dce8f4", bg="#141e28", padx=sc(8, self.k), pady=sc(4, self.k),
+            )
+            lbl.pack(padx=1, pady=1)
+            tx = int(self.winfo_rootx())
+            ty = int(self.winfo_rooty() + self.winfo_height() + 4)
+            tw.geometry(f"{tx:+d}{ty:+d}")
+            self._tooltip_win = tw
+            self._tooltip_lbl = lbl
+        except Exception:
+            self._hide_tooltip()
+
+    def _on_leave(self, _event=None):
+        self._hover = False
+        self._hide_tooltip()
+
+    def _on_destroy(self, _event=None):
+        self._hover = False
+        self._hide_tooltip()
+
+    def _hide_tooltip(self):
+        if self._tooltip_win is not None:
+            try:
+                self._tooltip_win.destroy()
+            except Exception:
+                pass
+        self._tooltip_win = None
+        self._tooltip_lbl = None

@@ -13,7 +13,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from version import APP_VERSION_TAG, SETUP_EXE_NAME
+from version import APP_VERSION_TAG, SETUP_EXE_NAME, AUDIO_SERVICE_VERSION
 
 CSC_EXE = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 SVC_CS = os.path.join(ROOT, "driver_src", "OpenMixerAudioService.cs")
@@ -93,6 +93,8 @@ def main() -> int:
         "--hidden-import", "virtual_ports",
         "--hidden-import", "port_verifier",
         "--hidden-import", "media_controller",
+        "--hidden-import", "sys_monitor",
+        "--hidden-import", "psutil",
         "--hidden-import", "app_sessions",
         "--hidden-import", "desktop_gui",
         "--hidden-import", "widgets",

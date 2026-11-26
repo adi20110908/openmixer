@@ -9,13 +9,15 @@ Features:
 """
 
 import ctypes
+from ctypes import wintypes
 import math
 import os
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 
 from version import APP_NAME, APP_VERSION, APP_VERSION_TAG
 from state_manager import (
@@ -24,6 +26,7 @@ from state_manager import (
 from audio_engine import AudioEngine
 from app_sessions import WindowsAppSessionManager
 from media_controller import SystemMediaController
+from sys_monitor import SystemMonitor
 from virtual_ports import (
     VIRTUAL_STRIP_PORT_NAMES,
     VIRTUAL_BUS_PORT_NAMES,
@@ -36,8 +39,48 @@ from widgets import (
     VM_MINT, VM_MINT_BG, VM_CORAL, VM_CYAN, VM_AMBER, VM_BTN_IDLE_BG,
     PillButton, RotaryKnob, IntelliPanPad, SurroundPanPad, MiniWidthSlider,
     MiniAppRow, VoicemeeterFader, SegmentedLedMeter, CassetteDeckWidget,
+    SystemMonitorWidget,
     sc as w_scale, sf as w_font,
 )
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def get_all_monitor_work_areas(root: tk.Tk) -> List[Tuple[int, int, int, int, bool]]:
+    """
+    Returns list of (left, top, right, bottom, is_primary) work areas across all
+    connected Windows displays (including negative-coordinate secondary monitors).
+    """
+    monitors: List[Tuple[int, int, int, int, bool]] = []
+    try:
+        user32 = ctypes.windll.user32
+        MONITORENUMPROC = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM
+        )
+
+        def _cb(hmon, _hdc, _lprect, _lparam):
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                w = mi.rcWork
+                monitors.append((int(w.left), int(w.top), int(w.right), int(w.bottom), bool(mi.dwFlags & 1)))
+            return True
+
+        cb_fn = MONITORENUMPROC(_cb)
+        user32.EnumDisplayMonitors(None, None, cb_fn, 0)
+    except Exception:
+        monitors = []
+
+    if not monitors:
+        monitors = [(0, 0, max(800, root.winfo_screenwidth()), max(600, root.winfo_screenheight()), True)]
+    return monitors
 
 BASE_WIN_W = 1288
 BASE_WIN_H = 668
@@ -92,9 +135,27 @@ class DesktopMixerApp:
         self.app_dir = app_dir
         self.app_sessions = WindowsAppSessionManager()
         self.media = SystemMediaController()
+        self.sys_mon = SystemMonitor()
         self._force_tape_mode = False
+        self._dragging = False
+        self._tick_after_id: Optional[str] = None
+        self._last_sys_mon_draw = 0.0
+        self.sys_monitor_widget: Optional[SystemMonitorWidget] = None
 
-        self.ui_scale = self._clamp_scale_to_screen(float(getattr(self.state_mgr, "ui_scale", 1.15)))
+        monitors = get_all_monitor_work_areas(self.root)
+        req_scale = float(getattr(self.state_mgr, "ui_scale", 1.15))
+        saved_x = getattr(self.state_mgr, "window_x", None)
+        saved_y = getattr(self.state_mgr, "window_y", None)
+
+        target_mon = self._primary_monitor(monitors)
+        if saved_x is not None and saved_y is not None:
+            est_w = w_scale(BASE_WIN_W, req_scale)
+            est_h = w_scale(BASE_WIN_H, req_scale)
+            found_mon = self._find_monitor_for_rect(saved_x, saved_y, est_w, est_h, monitors)
+            if found_mon is not None:
+                target_mon = found_mon
+
+        self.ui_scale = self._clamp_scale_to_monitor(req_scale, target_mon)
         self.win_w = self._s(BASE_WIN_W)
         self.win_h = self._s(BASE_WIN_H)
         self.root.title(f"{APP_NAME} {APP_VERSION_TAG}")
@@ -102,11 +163,18 @@ class DesktopMixerApp:
         self.root.resizable(False, False)
         self.root.overrideredirect(True)
 
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        px = max(0, (sw - self.win_w) // 2)
-        py = max(0, (sh - self.win_h) // 2 - self._s(12))
-        self.root.geometry(f"{self.win_w}x{self.win_h}+{px}+{py}")
+        m_l, m_t, m_r, m_b, _ = target_mon
+        if saved_x is not None and saved_y is not None and self._find_monitor_for_rect(saved_x, saved_y, self.win_w, self.win_h, monitors) is not None:
+            max_x = max(m_l, m_r - self.win_w)
+            max_y = max(m_t, m_b - self.win_h)
+            px = max(m_l, min(int(saved_x), max_x))
+            py = max(m_t, min(int(saved_y), max_y))
+        else:
+            mw = max(800, m_r - m_l)
+            mh = max(600, m_b - m_t)
+            px = m_l + max(0, (mw - self.win_w) // 2)
+            py = m_t + max(0, (mh - self.win_h) // 2 - self._s(8))
+        self.root.geometry(self._format_geom(self.win_w, self.win_h, px, py))
 
         ico = find_icon_path(app_dir)
         if ico:
@@ -137,9 +205,11 @@ class DesktopMixerApp:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.media.start()
+        if getattr(self.state_mgr, "show_sys_monitor", True):
+            self.sys_mon.start()
         self._app_poll_thread = threading.Thread(target=self._poll_windows_apps_loop, daemon=True)
         self._app_poll_thread.start()
-        self.root.after(28, self._ui_tick_loop)
+        self._tick_after_id = self.root.after(28, self._ui_tick_loop)
         om_now = sum(1 for v in detect_openmixer_ports(self.engine.devices_cache).values() if v is not None)
         if om_now < 6 or "--autostart" in sys.argv:
             for delay_ms in (5000, 12000, 22000, 35000):
@@ -151,13 +221,55 @@ class DesktopMixerApp:
     def _f(self, pt: float) -> int:
         return w_font(pt, self.ui_scale)
 
-    def _clamp_scale_to_screen(self, scale: float) -> float:
-        sw = max(800, self.root.winfo_screenwidth())
-        sh = max(600, self.root.winfo_screenheight())
+    @staticmethod
+    def _format_geom(w: int, h: int, x: int, y: int) -> str:
+        return f"{int(w)}x{int(h)}{int(x):+d}{int(y):+d}"
+
+    @staticmethod
+    def _primary_monitor(monitors: List[Tuple[int, int, int, int, bool]]) -> Tuple[int, int, int, int, bool]:
+        for m in monitors:
+            if m[4]:
+                return m
+        return monitors[0]
+
+    @staticmethod
+    def _find_monitor_for_rect(x: int, y: int, w: int, h: int, monitors: List[Tuple[int, int, int, int, bool]]) -> Optional[Tuple[int, int, int, int, bool]]:
+        best_mon = None
+        best_area = 0
+        req_w = min(80, max(1, w))
+        req_h = min(40, max(1, h))
+        for m in monitors:
+            ml, mt, mr, mb, _ = m
+            ow = min(x + w, mr) - max(x, ml)
+            oh = min(y + h, mb) - max(y, mt)
+            if ow >= req_w and oh >= req_h:
+                area = ow * oh
+                if area > best_area:
+                    best_area = area
+                    best_mon = m
+        return best_mon
+
+    def _find_monitor_for_point(self, cx: int, cy: int, monitors: List[Tuple[int, int, int, int, bool]]) -> Tuple[int, int, int, int, bool]:
+        for m in monitors:
+            if m[0] <= cx < m[2] and m[1] <= cy < m[3]:
+                return m
+        return self._primary_monitor(monitors)
+
+    @staticmethod
+    def _clamp_scale_to_monitor(scale: float, mon: Tuple[int, int, int, int, bool]) -> float:
+        sw = max(800, mon[2] - mon[0])
+        sh = max(600, mon[3] - mon[1])
         max_w_scale = (sw * 0.96) / BASE_WIN_W
         max_h_scale = (sh * 0.92) / BASE_WIN_H
         max_fit = max(0.85, min(1.50, max_w_scale, max_h_scale))
         return round(max(0.85, min(scale, max_fit)), 2)
+
+    def _clamp_scale_to_screen(self, scale: float) -> float:
+        monitors = get_all_monitor_work_areas(self.root)
+        cx = self.root.winfo_x() + max(1, self.win_w // 2) if hasattr(self, "win_w") else 0
+        cy = self.root.winfo_y() + max(1, self.win_h // 2) if hasattr(self, "win_h") else 0
+        mon = self._find_monitor_for_point(cx, cy, monitors) if hasattr(self, "win_w") else self._primary_monitor(monitors)
+        return self._clamp_scale_to_monitor(scale, mon)
 
     def _build_ui_shell(self):
         if self.shell is not None:
@@ -183,26 +295,39 @@ class DesktopMixerApp:
         self._build_status_bar()
 
     def _set_ui_scale(self, new_scale: float):
-        clamped = self._clamp_scale_to_screen(float(new_scale))
+        monitors = get_all_monitor_work_areas(self.root)
+        cx = self.root.winfo_x() + self.win_w // 2
+        cy = self.root.winfo_y() + self.win_h // 2
+        mon = self._find_monitor_for_point(cx, cy, monitors)
+
+        clamped = self._clamp_scale_to_monitor(float(new_scale), mon)
         self.ui_scale = clamped
         self.state_mgr.ui_scale = clamped
-        self.state_mgr.save_to_disk()
 
         self.win_w = self._s(BASE_WIN_W)
         self.win_h = self._s(BASE_WIN_H)
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        px = max(0, (sw - self.win_w) // 2)
-        py = max(0, (sh - self.win_h) // 2 - self._s(12))
-        self.root.geometry(f"{self.win_w}x{self.win_h}+{px}+{py}")
+        m_l, m_t, m_r, m_b, _ = mon
+        mw = max(800, m_r - m_l)
+        mh = max(600, m_b - m_t)
+        px = m_l + max(0, (mw - self.win_w) // 2)
+        py = m_t + max(0, (mh - self.win_h) // 2 - self._s(8))
+        self.root.geometry(self._format_geom(self.win_w, self.win_h, px, py))
+        self.state_mgr.window_x = int(px)
+        self.state_mgr.window_y = int(py)
+        self.state_mgr.save_to_disk()
 
         self._build_ui_shell()
         self._last_app_snapshots = {5: None, 6: None, 7: None}
+        self._last_sys_mon_draw = 0.0
         self._refresh_all_labels()
 
     def _auto_fit_ui_scale(self):
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
+        monitors = get_all_monitor_work_areas(self.root)
+        cx = self.root.winfo_x() + self.win_w // 2
+        cy = self.root.winfo_y() + self.win_h // 2
+        mon = self._find_monitor_for_point(cx, cy, monitors)
+        sw = max(800, mon[2] - mon[0])
+        sh = max(600, mon[3] - mon[1])
         best = min((sw * 0.94) / BASE_WIN_W, (sh * 0.90) / BASE_WIN_H, 1.40)
         self._set_ui_scale(max(1.0, round(best, 2)))
 
@@ -228,11 +353,32 @@ class DesktopMixerApp:
             self.root.iconify()
 
     def _start_drag(self, event):
+        self._dragging = True
         self._drag_off_x = event.x_root - self.root.winfo_x()
         self._drag_off_y = event.y_root - self.root.winfo_y()
 
     def _do_drag(self, event):
-        self.root.geometry(f"+{event.x_root - self._drag_off_x}+{event.y_root - self._drag_off_y}")
+        nx = int(event.x_root - self._drag_off_x)
+        ny = int(event.y_root - self._drag_off_y)
+        self.root.geometry(f"{nx:+d}{ny:+d}")
+
+    def _end_drag(self, _event=None):
+        if self._dragging:
+            self._dragging = False
+            self._save_window_position(save_disk=True)
+
+    def _save_window_position(self, save_disk: bool = True):
+        try:
+            wx = int(self.root.winfo_x())
+            wy = int(self.root.winfo_y())
+            if wx <= -30000 or wy <= -30000:
+                return
+            self.state_mgr.window_x = wx
+            self.state_mgr.window_y = wy
+            if save_disk:
+                self.state_mgr.save_to_disk()
+        except Exception:
+            pass
 
     def _refresh_reboot_flag(self):
         try:
@@ -324,6 +470,7 @@ class DesktopMixerApp:
         top.pack_propagate(False)
         top.bind("<Button-1>", self._start_drag)
         top.bind("<B1-Motion>", self._do_drag)
+        top.bind("<ButtonRelease-1>", self._end_drag)
 
         logo = tk.Frame(top, bg=VM_BG_TOPBAR)
         logo.place(x=self._s(10), y=self._s(7))
@@ -337,12 +484,30 @@ class DesktopMixerApp:
             w_item.pack(side=tk.LEFT)
             w_item.bind("<Button-1>", self._start_drag)
             w_item.bind("<B1-Motion>", self._do_drag)
+            w_item.bind("<ButtonRelease-1>", self._end_drag)
 
         sub = tk.Label(top, text="OPEN-SOURCE EDITION  ·  OWN VIRTUAL AUDIO PORTS & LIVE MEDIA CONTROL",
                        font=("Segoe UI", self._f(7)), fg="#7691ab", bg=VM_BG_TOPBAR)
         sub.place(x=self._s(12), y=self._s(35))
         sub.bind("<Button-1>", self._start_drag)
         sub.bind("<B1-Motion>", self._do_drag)
+        sub.bind("<ButtonRelease-1>", self._end_drag)
+
+        # Inline Xubuntu-style Mini System Monitor (CPU | RAM | DISK | GPU | NET)
+        self.sys_monitor_widget = SystemMonitorWidget(
+            top,
+            width=self._s(380),
+            height=self._s(36),
+            bg=VM_BG_TOPBAR,
+            scale=k,
+            on_right_click=self._popup_sys_monitor_menu,
+        )
+        self.sys_monitor_widget.bind("<Button-1>", self._start_drag, add="+")
+        self.sys_monitor_widget.bind("<B1-Motion>", self._do_drag, add="+")
+        self.sys_monitor_widget.bind("<ButtonRelease-1>", self._end_drag, add="+")
+        if getattr(self.state_mgr, "show_sys_monitor", True):
+            self.sys_monitor_widget.place(x=self._s(398), y=self._s(9))
+            self.sys_monitor_widget.update_metrics(self.sys_mon.get_metrics())
 
         tk.Frame(top, bg=VM_HAIRLINE, width=1, height=top_h).place(x=self._s(858), y=0)
 
@@ -1191,6 +1356,12 @@ class DesktopMixerApp:
         res_menu.add_command(label="   Auto-Fit to Screen", command=self._auto_fit_ui_scale)
         menu.add_cascade(label=f"Window Size / Resolution  ({int(round(self.ui_scale * 100))}%)", menu=res_menu)
 
+        sm_mark = "✓ " if getattr(self.state_mgr, "show_sys_monitor", True) else "   "
+        menu.add_command(
+            label=f"{sm_mark}Show System Monitor  (CPU · RAM · DISK · GPU · NET)",
+            command=self._toggle_sys_monitor,
+        )
+
         menu.add_separator()
         menu.add_command(label="Special FX Settings (Reverb / Delay)…", command=self._open_special_fx_dialog)
         menu.add_command(label="VBAN Network Stream Settings…", command=self._open_vban_dialog)
@@ -1637,6 +1808,13 @@ class DesktopMixerApp:
                 pk_txt = "-∞" if pk <= 1e-4 else f"{int(round(20.0 * math.log10(pk)))}"
                 self.bus_refs[b_idx]["lbl_pk"].config(text=pk_txt)
 
+            # System Monitor update (~2 Hz UI refresh synced to 1 Hz background poller)
+            now_m = time.monotonic()
+            if getattr(self.state_mgr, "show_sys_monitor", True) and (now_m - self._last_sys_mon_draw >= 0.45):
+                self._last_sys_mon_draw = now_m
+                if self.sys_monitor_widget is not None and self.sys_monitor_widget.winfo_exists():
+                    self.sys_monitor_widget.update_metrics(self.sys_mon.get_metrics())
+
             # Cassette Deck: Auto Live Media (Spotify / YouTube / Opera / Edge) OR Local WAV Tape!
             tape = self.engine.tape
             m_info = self.media.get_info()
@@ -1670,7 +1848,30 @@ class DesktopMixerApp:
                 )
         except Exception:
             pass
-        self.root.after(28, self._ui_tick_loop)
+        if self.running:
+            self._tick_after_id = self.root.after(28, self._ui_tick_loop)
+
+    def _toggle_sys_monitor(self):
+        new_val = not bool(getattr(self.state_mgr, "show_sys_monitor", True))
+        self.state_mgr.show_sys_monitor = new_val
+        self.state_mgr.save_to_disk()
+        if new_val:
+            self.sys_mon.start()
+            if self.sys_monitor_widget is not None and self.sys_monitor_widget.winfo_exists():
+                self.sys_monitor_widget.place(x=self._s(398), y=self._s(9))
+                self.sys_monitor_widget.update_metrics(self.sys_mon.get_metrics())
+        else:
+            if self.sys_monitor_widget is not None and self.sys_monitor_widget.winfo_exists():
+                self.sys_monitor_widget._hide_tooltip()
+                self.sys_monitor_widget.place_forget()
+            self.sys_mon.stop()
+
+    def _popup_sys_monitor_menu(self, event):
+        menu = tk.Menu(self.root, tearoff=0, bg="#1f2b37", fg=VM_TEXT_LIGHT,
+                       activebackground="#2f5678", activeforeground="#ffffff",
+                       font=("Segoe UI", max(8, self._f(8))))
+        menu.add_command(label="Hide System Monitor  (Re-enable in Menu)", command=self._toggle_sys_monitor)
+        menu.tk_popup(event.x_root, event.y_root)
 
     def _autostart_port_rescan(self):
         if not self.running:
@@ -1746,7 +1947,24 @@ class DesktopMixerApp:
 
     def on_close(self):
         self.running = False
-        self.media.stop()
-        self.engine.stop()
+        if self._tick_after_id is not None:
+            try:
+                self.root.after_cancel(self._tick_after_id)
+            except Exception:
+                pass
+            self._tick_after_id = None
+        self._save_window_position(save_disk=False)
+        try:
+            self.sys_mon.stop()
+        except Exception:
+            pass
+        try:
+            self.media.stop()
+        except Exception:
+            pass
+        try:
+            self.engine.stop()
+        except Exception:
+            pass
         self.state_mgr.save_to_disk()
         self.root.destroy()
