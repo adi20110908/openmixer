@@ -1,5 +1,12 @@
 # OpenMixer Potato — Changelog
 
+## v0.10 (2026-11-26)
+- **Glitch-Free Audio Engine (`src/audio_engine.py`, `src/audio_bridge.py`, `main.py`):**
+  - **Adaptive Continuous Drift-Free Jitter Buffers (`FastRingBuffer`):** Added a 20 ms (`960`-frame) jitter prefill cushion, click-free micro fade-in/fade-out guards, and continuous fractional-phase proportional rate tracking (mini-ASRC with `±5 ms` deadband and exact bit-transparent 1:1 copy fast path) — eliminating zero-gap underrun clicks and 64 ms hard buffer skips between USB/IP (`48001.4 Hz`), `_mix_loop`, and WASAPI hardware crystals.
+  - **480-Frame (10.00 ms) Engine Quantum Alignment:** Aligned `AudioEngine`, `main.py`, and WASAPI hardware callbacks to `480` frames to match `OpenMixerAudioService`'s 10.00 ms USB/IP ISO bursts and Windows shared-mode Realtek periods 1:1 (eliminating back-to-back 0.01 ms callback bursts).
+  - **Vectorized LTI `BiquadFilterPy` (7.4× Faster, Releases GIL):** Replaced per-sample Python EQ loops (`0.47 ms/band` holding the GIL) with exact block LTI `np.convolve` impulse/zero-input responses (`0.064 ms/band`).
+  - **Real-Time Priority, 1 ms Windows Timer & Pre-Allocated Buffers:** Enabled `timeBeginPeriod(1)`, raised audio/bridge thread priority (`THREAD_PRIORITY_HIGHEST` / `ABOVE_NORMAL`), enlarged localhost UDP socket buffers (`256 KB`), smoothed fader transitions against zipper clicks, fixed `VbanSender` chunking for `480`-frame blocks, and eliminated per-tick NumPy heap allocations in `_mix_loop`.
+
 ## v0.9 (2026-11-26)
 - **Fixed Multi-Monitor Top-Bar Drag Jump & Negative-X Position Restoration (`src/desktop_gui.py`):**
   - Corrected Tcl/Tk geometry formatting from `{x:+d}{y:+d}` (which Tcl interprets `-X` as distance from the right screen edge, causing the window to teleport/jump when grabbed or restored on left negative-X monitors) to `+{x}+{y}`, plus added a `_dragging` state guard in `_do_drag`, preserved startup position across `_register_taskbar_style`, and bound drag events across the entire non-button Top Bar (`logo` frame, `hw_info`, and `HARDWARE OUT` header).

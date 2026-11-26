@@ -44,7 +44,7 @@ def main():
     state_mgr = None
     try:
         state_mgr = StateManager(config_file=config_file)
-        engine = AudioEngine(state_mgr=state_mgr, sample_rate=48000, block_size=256)
+        engine = AudioEngine(state_mgr=state_mgr, sample_rate=48000, block_size=480)
         engine.start()
 
         root = tk.Tk()

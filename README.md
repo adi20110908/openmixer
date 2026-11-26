@@ -1,9 +1,15 @@
-# OpenMixer Potato x64 (v0.9)
+# OpenMixer Potato x64 (v0.10)
 ### Free, Open-Source Virtual Audio Mixer Console
 
 OpenMixer Potato is a standalone, single-file native Windows desktop virtual audio mixer (`OpenMixer.exe`) — completely free, open-source, independent from Voicemeeter, with zero paywalls, zero nag screens, and zero session timeouts.
 
 ---
+
+## What's New in v0.10
+
+1. **Glitch-Free, Drift-Free Real-Time Audio Engine:**
+   - **Adaptive Continuous Jitter Buffers (`FastRingBuffer`):** Added a `960`-frame (`20 ms`) prefill cushion and continuous proportional fractional-phase clock-drift tracking (mini-ASRC) so hardware, USB/IP, and mixer clocks stay sample-accurate with zero clicks or hard skips.
+   - **10 ms (`480`-Frame) Hardware Alignment + Vectorized LTI EQ:** Aligned `AudioEngine` and WASAPI callbacks (`480` frames) 1:1 with `OpenMixerAudioService` USB/IP bursts and Windows shared-mode audio periods, replaced pure-Python sample EQ loops with 7.4× faster GIL-free vectorized LTI `BiquadFilterPy`, enabled 1 ms Windows multimedia timer + real-time thread priority, smoothed fader transitions, and enlarged `256 KB` UDP bridge buffers.
 
 ## What's New in v0.9
 

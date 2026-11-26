@@ -12,6 +12,7 @@ Connects OpenMixer.exe directly with OpenMixerAudioService.exe (127.0.0.1:32410)
 Zero WASAPI loopback overhead and single-direction endpoints in Windows Sound Settings.
 """
 
+import ctypes
 import socket
 import struct
 import threading
@@ -69,6 +70,11 @@ class OpenMixerAudioBridge:
             return
         self._running = True
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+        except OSError:
+            pass
         self._sock.bind(("127.0.0.1", 0))
         self._sock.settimeout(0.25)
 
@@ -109,6 +115,11 @@ class OpenMixerAudioBridge:
                 time.sleep(0.1)
 
     def _rx_loop(self):
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.SetThreadPriority(k32.GetCurrentThread(), 1)  # THREAD_PRIORITY_ABOVE_NORMAL
+        except Exception:
+            pass
         while self._running:
             s = self._sock
             if s is None:

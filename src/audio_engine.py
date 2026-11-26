@@ -10,6 +10,8 @@ Includes:
 - Real VBAN UDP Network Audio Streamer (28-byte VBAN PCM16 protocol)
 """
 
+import ctypes
+import math
 import os
 import struct
 import socket
@@ -38,29 +40,50 @@ def resample_stereo(data: np.ndarray, target_frames: int) -> np.ndarray:
 
 
 class FastRingBuffer:
-    """Pre-allocated circular buffer for real-time stereo audio streaming."""
-    def __init__(self, capacity: int = 16384, channels: int = 2):
-        self.capacity = capacity
-        self.channels = channels
-        self.buffer = np.zeros((capacity, channels), dtype=np.float32)
-        self.head = 0
-        self.tail = 0
+    """
+    Continuous drift-free jitter buffer with prefill cushion, click-free fades,
+    and proportional fractional-phase clock-drift tracking (mini-ASRC).
+    """
+
+    def __init__(self, capacity: int = 32768, channels: int = 2, target_fill: int = 1440):
+        self.capacity = int(capacity)
+        self.channels = int(channels)
+        self.target_fill = int(target_fill)
+        self.buffer = np.zeros((self.capacity, self.channels), dtype=np.float32)
+        self.head: int = 0
+        self.read_pos: float = 0.0
+        self.primed: bool = False
+        self.avg_fill: float = float(self.target_fill)
+        self._last_sample = np.zeros(self.channels, dtype=np.float32)
+        self.underruns: int = 0
+        self.overflow_resets: int = 0
         self.lock = threading.Lock()
 
     def clear(self):
         with self.lock:
             self.head = 0
-            self.tail = 0
+            self.read_pos = 0.0
+            self.primed = False
+            self.avg_fill = float(self.target_fill)
+            self._last_sample.fill(0.0)
             self.buffer.fill(0.0)
 
     def write(self, data: np.ndarray) -> int:
         frames = len(data)
         if frames == 0:
             return 0
-        if frames >= self.capacity:
-            data = data[-self.capacity:]
-            frames = self.capacity
+        if data.dtype != np.float32:
+            data = data.astype(np.float32, copy=False)
+        if frames >= self.capacity - 16:
+            data = data[-(self.capacity // 4):]
+            frames = len(data)
         with self.lock:
+            avail = self.head - self.read_pos
+            if avail + frames > self.capacity - 16:
+                self.read_pos = float(self.head - self.target_fill)
+                self.avg_fill = float(self.target_fill)
+                self.overflow_resets += 1
+
             idx = self.head % self.capacity
             end = idx + frames
             if end <= self.capacity:
@@ -71,34 +94,106 @@ class FastRingBuffer:
                 self.buffer[idx:] = data[:c1]
                 self.buffer[:c2] = data[c1:]
             self.head += frames
-            if self.head - self.tail > self.capacity:
-                self.tail = self.head - self.capacity
         return frames
 
     def read(self, frames: int) -> np.ndarray:
-        out = np.zeros((frames, self.channels), dtype=np.float32)
+        if frames <= 0:
+            return np.zeros((0, self.channels), dtype=np.float32)
         with self.lock:
-            avail = self.head - self.tail
-            if avail > 4096:
-                self.tail = self.head - 1024
-                avail = 1024
-            to_read = min(frames, avail)
-            if to_read > 0:
-                idx = self.tail % self.capacity
-                end = idx + to_read
+            avail = float(self.head) - self.read_pos
+            need_fade_in = False
+
+            if not self.primed:
+                if avail < float(self.target_fill):
+                    return np.zeros((frames, self.channels), dtype=np.float32)
+                if avail > float(self.target_fill * 3):
+                    self.read_pos = float(self.head - self.target_fill)
+                    avail = float(self.target_fill)
+                self.primed = True
+                self.avg_fill = avail
+                need_fade_in = True
+
+            if avail > 6144.0:
+                self.read_pos = float(self.head - self.target_fill)
+                avail = float(self.target_fill)
+                self.avg_fill = avail
+                self.overflow_resets += 1
+                need_fade_in = True
+
+            self.avg_fill = 0.99 * self.avg_fill + 0.01 * avail
+            err = self.avg_fill - float(self.target_fill)
+            deadband = 240.0
+            if abs(err) <= deadband:
+                rate = 1.0
+            else:
+                eff_err = err - math.copysign(deadband, err)
+                adj = max(-0.005, min(0.005, eff_err / 100000.0))
+                rate = 1.0 + adj
+
+            # True starvation (stream paused / stopped): smooth micro fade-out to zero (zero click)
+            if avail < (frames * rate + 2.0):
+                out = np.zeros((frames, self.channels), dtype=np.float32)
+                avail_int = max(0, int(math.floor(avail)))
+                take = min(frames, avail_int)
+                if take > 0:
+                    start_i = int(math.floor(self.read_pos))
+                    s0 = start_i % self.capacity
+                    s1 = s0 + take
+                    if s1 <= self.capacity:
+                        out[:take] = self.buffer[s0:s1]
+                    else:
+                        c1 = self.capacity - s0
+                        out[:c1] = self.buffer[s0:]
+                        out[c1:take] = self.buffer[: take - c1]
+                    fade_n = min(32, take)
+                    ramp = np.linspace(1.0, 0.0, fade_n, dtype=np.float32)[:, np.newaxis]
+                    out[take - fade_n: take] *= ramp
+                elif float(np.max(np.abs(self._last_sample))) > 1e-6:
+                    fade_n = min(32, frames)
+                    ramp = np.linspace(1.0, 0.0, fade_n, dtype=np.float32)[:, np.newaxis]
+                    out[:fade_n] = self._last_sample * ramp
+                self.primed = False
+                self.read_pos = float(self.head)
+                self.avg_fill = float(self.target_fill)
+                self._last_sample.fill(0.0)
+                self.underruns += 1
+                return out
+
+            # Exact bit-transparent fast path when no clock drift correction is needed
+            frac_err = abs(self.read_pos - round(self.read_pos))
+            if rate == 1.0 and frac_err < 1e-6:
+                r_int = int(round(self.read_pos))
+                idx = r_int % self.capacity
+                end = idx + frames
                 if end <= self.capacity:
-                    out[:to_read] = self.buffer[idx:end]
+                    out = self.buffer[idx:end].copy()
                 else:
+                    out = np.empty((frames, self.channels), dtype=np.float32)
                     c1 = self.capacity - idx
-                    c2 = to_read - c1
                     out[:c1] = self.buffer[idx:]
-                    out[c1:to_read] = self.buffer[:c2]
-                self.tail += to_read
-        return out
+                    out[c1:] = self.buffer[: frames - c1]
+                self.read_pos = float(r_int + frames)
+            else:
+                # Continuous fractional-phase linear interpolation (no phase discontinuity)
+                positions = self.read_pos + np.arange(frames, dtype=np.float64) * rate
+                idx0 = np.floor(positions).astype(np.int64)
+                frac = (positions - idx0).astype(np.float32)[:, np.newaxis]
+                i0 = idx0 % self.capacity
+                i1 = (idx0 + 1) % self.capacity
+                out = self.buffer[i0] * (1.0 - frac) + self.buffer[i1] * frac
+                self.read_pos += frames * rate
+
+            if need_fade_in:
+                fade_n = min(32, frames)
+                ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)[:, np.newaxis]
+                out[:fade_n] *= ramp
+
+            self._last_sample[:] = out[-1]
+            return out
 
 
 class BiquadFilterPy:
-    """Direct Form II Transposed stereo biquad filter (LowShelf, Peaking, HighShelf, HighPass)."""
+    """Direct Form II Transposed stereo biquad with vectorized LTI block convolution (GIL-free)."""
     def __init__(self, mode: str, freq: float, q: float = 0.707):
         self.mode = mode
         self.freq = freq
@@ -108,9 +203,47 @@ class BiquadFilterPy:
         self.b0, self.b1, self.b2 = 1.0, 0.0, 0.0
         self.a1, self.a2 = 0.0, 0.0
         self.z1_l = self.z2_l = self.z1_r = self.z2_r = 0.0
+        self._lti_n: int = 0
+        self._lti_dirty: bool = True
+        self._h: Optional[np.ndarray] = None
+        self._hz1: Optional[np.ndarray] = None
+        self._hz2: Optional[np.ndarray] = None
 
     def reset(self):
         self.z1_l = self.z2_l = self.z1_r = self.z2_r = 0.0
+
+    def _rebuild_lti(self, n: int):
+        b0, b1, b2, a1, a2 = self.b0, self.b1, self.b2, self.a1, self.a2
+        h = np.empty(n, dtype=np.float64)
+        z1 = z2 = 0.0
+        for i in range(n):
+            x = 1.0 if i == 0 else 0.0
+            y = b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
+            h[i] = y
+
+        hz1 = np.empty(n, dtype=np.float64)
+        z1, z2 = 1.0, 0.0
+        for i in range(n):
+            y = z1
+            z1 = -a1 * y + z2
+            z2 = -a2 * y
+            hz1[i] = y
+
+        hz2 = np.empty(n, dtype=np.float64)
+        z1, z2 = 0.0, 1.0
+        for i in range(n):
+            y = z1
+            z1 = -a1 * y + z2
+            z2 = -a2 * y
+            hz2[i] = y
+
+        self._h = h.astype(np.float32)
+        self._hz1 = hz1.astype(np.float32)
+        self._hz2 = hz2.astype(np.float32)
+        self._lti_n = n
+        self._lti_dirty = False
 
     def update(self, sr: float, gain_db: float):
         if self.mode != "high_pass" and abs(gain_db - self.last_gain_db) < 0.02:
@@ -121,6 +254,7 @@ class BiquadFilterPy:
         if self.mode != "high_pass" and abs(gain_db) < 0.05:
             self.active = False
             self.b0, self.b1, self.b2, self.a1, self.a2 = 1.0, 0.0, 0.0, 0.0, 0.0
+            self._lti_dirty = True
             return
 
         omega = 2.0 * np.pi * (self.freq / sr)
@@ -166,31 +300,54 @@ class BiquadFilterPy:
         self.b0, self.b1, self.b2 = b0 * inv, b1 * inv, b2 * inv
         self.a1, self.a2 = a1 * inv, a2 * inv
         self.active = True
+        self._lti_dirty = True
 
     def process(self, block: np.ndarray) -> np.ndarray:
-        if not self.active:
+        if not self.active or len(block) == 0:
             return block
-        out = np.empty_like(block)
-        b0, b1, b2, a1, a2 = self.b0, self.b1, self.b2, self.a1, self.a2
-        z1_l, z2_l = self.z1_l, self.z2_l
-        z1_r, z2_r = self.z1_r, self.z2_r
-        for i in range(len(block)):
-            in_l = float(block[i, 0])
-            ol = b0 * in_l + z1_l
-            z1_l = b1 * in_l - a1 * ol + z2_l
-            z2_l = b2 * in_l - a2 * ol
+        n = len(block)
+        if n < 2:
+            out = np.empty_like(block)
+            b0, b1, b2, a1, a2 = self.b0, self.b1, self.b2, self.a1, self.a2
+            in_l = float(block[0, 0])
+            ol = b0 * in_l + self.z1_l
+            self.z1_l = b1 * in_l - a1 * ol + self.z2_l
+            self.z2_l = b2 * in_l - a2 * ol
+            in_r = float(block[0, 1])
+            or_ = b0 * in_r + self.z1_r
+            self.z1_r = b1 * in_r - a1 * or_ + self.z2_r
+            self.z2_r = b2 * in_r - a2 * or_
+            out[0, 0] = ol
+            out[0, 1] = or_
+            return out
 
-            in_r = float(block[i, 1])
-            or_ = b0 * in_r + z1_r
-            z1_r = b1 * in_r - a1 * or_ + z2_r
-            z2_r = b2 * in_r - a2 * or_
+        if self._lti_dirty or self._lti_n != n or self._h is None:
+            self._rebuild_lti(n)
 
-            out[i, 0] = ol
-            out[i, 1] = or_
+        xl = block[:, 0]
+        xr = block[:, 1]
+        yl = np.convolve(xl, self._h)[:n] + self.z1_l * self._hz1 + self.z2_l * self._hz2
+        yr = np.convolve(xr, self._h)[:n] + self.z1_r * self._hz1 + self.z2_r * self._hz2
+
+        b1, b2, a1, a2 = self.b1, self.b2, self.a1, self.a2
+        xl_1, xl_2 = float(xl[-1]), float(xl[-2])
+        yl_1, yl_2 = float(yl[-1]), float(yl[-2])
+        xr_1, xr_2 = float(xr[-1]), float(xr[-2])
+        yr_1, yr_2 = float(yr[-1]), float(yr[-2])
+
+        z2_l = b2 * xl_1 - a2 * yl_1
+        z1_l = b1 * xl_1 - a1 * yl_1 + (b2 * xl_2 - a2 * yl_2)
+        z2_r = b2 * xr_1 - a2 * yr_1
+        z1_r = b1 * xr_1 - a1 * yr_1 + (b2 * xr_2 - a2 * yr_2)
+
         self.z1_l = 0.0 if abs(z1_l) < 1e-15 else z1_l
         self.z2_l = 0.0 if abs(z2_l) < 1e-15 else z2_l
         self.z1_r = 0.0 if abs(z1_r) < 1e-15 else z1_r
         self.z2_r = 0.0 if abs(z2_r) < 1e-15 else z2_r
+
+        out = np.empty((n, 2), dtype=np.float32)
+        out[:, 0] = yl
+        out[:, 1] = yr
         return out
 
 
@@ -445,27 +602,32 @@ class VbanSender:
     def send_block(self, block: np.ndarray, ip: str, port: int, stream_name: str):
         try:
             self._ensure_socket()
-            # VBAN max 256 samples per UDP packet
-            n_samples = min(256, len(block))
-            pcm = np.clip(block[:n_samples] * 32767.0, -32768.0, 32767.0).astype("<i2")
-            # SR index 3 = 48000 Hz in VBAN spec
-            sr_byte = 3
-            nb_sample = n_samples - 1
+            total = len(block)
+            if total <= 0:
+                return
+            # VBAN max 256 samples per UDP packet (chunk cleanly for 480-frame blocks)
+            sr_byte = 3  # SR index 3 = 48000 Hz in VBAN spec
             nb_channel = 1  # 2 channels (0-indexed)
             data_format = 1  # VBAN_DATATYPE_INT16
             name_bytes = stream_name.encode("ascii", errors="ignore")[:16].ljust(16, b"\x00")
-            header = struct.pack(
-                "<4sBBBB16sI",
-                b"VBAN",
-                sr_byte,
-                nb_sample,
-                nb_channel,
-                data_format,
-                name_bytes,
-                self.frame_counter & 0xFFFFFFFF,
-            )
-            self.frame_counter += 1
-            self.sock.sendto(header + pcm.tobytes(), (ip, int(port)))
+            off = 0
+            while off < total:
+                chunk = block[off: off + 240]
+                n_samples = len(chunk)
+                pcm = np.clip(chunk * 32767.0, -32768.0, 32767.0).astype("<i2")
+                header = struct.pack(
+                    "<4sBBBB16sI",
+                    b"VBAN",
+                    sr_byte,
+                    n_samples - 1,
+                    nb_channel,
+                    data_format,
+                    name_bytes,
+                    self.frame_counter & 0xFFFFFFFF,
+                )
+                self.frame_counter += 1
+                self.sock.sendto(header + pcm.tobytes(), (ip, int(port)))
+                off += n_samples
         except Exception:
             pass
 
@@ -479,12 +641,13 @@ class VbanSender:
 
 
 class AudioEngine:
-    def __init__(self, state_mgr: StateManager, sample_rate: int = 48000, block_size: int = 256):
+    def __init__(self, state_mgr: StateManager, sample_rate: int = 48000, block_size: int = 480):
         self.state_mgr = state_mgr
         self.sample_rate = sample_rate
         self.block_size = block_size
         self.running = False
         self.stream_lock = threading.Lock()
+        self._timer_enabled = False
 
         self.pa: Optional[pa.PyAudio] = None
         self.devices_cache: List[Dict[str, Any]] = []
@@ -499,8 +662,14 @@ class AudioEngine:
         self.strip_status: List[Tuple[str, str]] = [("disconnected", "")] * TOTAL_STRIPS
         self.bus_status: List[Tuple[str, str]] = [("disconnected", "")] * TOTAL_BUSES
 
-        self.strip_ring_buffers = [FastRingBuffer(16384, 2) for _ in range(TOTAL_STRIPS)]
-        self.bus_ring_buffers = [FastRingBuffer(16384, 2) for _ in range(TOTAL_BUSES)]
+        self.strip_ring_buffers = [FastRingBuffer(32768, 2, target_fill=1440) for _ in range(TOTAL_STRIPS)]
+        self.bus_ring_buffers = [FastRingBuffer(32768, 2, target_fill=1440) for _ in range(TOTAL_BUSES)]
+        self._prev_strip_gains = [
+            (10.0 ** (s.gain_db / 20.0) if s.gain_db > -59.5 else 0.0) for s in self.state_mgr.strips
+        ]
+        self._prev_bus_gains = [
+            (10.0 ** (b.gain_db / 20.0) if b.gain_db > -59.5 else 0.0) for b in self.state_mgr.buses
+        ]
 
         # Telemetry
         self.strip_peaks = [[0.0, 0.0] for _ in range(TOTAL_STRIPS)]
@@ -707,6 +876,16 @@ class AudioEngine:
         if self.running:
             return
         self.running = True
+        try:
+            ctypes.windll.winmm.timeBeginPeriod(1)
+            self._timer_enabled = True
+        except Exception:
+            self._timer_enabled = False
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.SetPriorityClass(k32.GetCurrentProcess(), 0x00008000)  # ABOVE_NORMAL_PRIORITY_CLASS
+        except Exception:
+            pass
         self.bridge.start()
         self._sync_all_devices()
         self.mix_thread = threading.Thread(target=self._mix_loop, name="OpenMixer-Engine", daemon=True)
@@ -721,6 +900,12 @@ class AudioEngine:
         self.tape.stop()
         self.vban.close()
         self._close_all_streams()
+        if self._timer_enabled:
+            self._timer_enabled = False
+            try:
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:
+                pass
 
     def restart(self):
         self.stop()
@@ -951,27 +1136,40 @@ class AudioEngine:
                 stereo = rb.read(frame_count)
             data = (stereo[:, 0] + stereo[:, 1]) * 0.5 if channels == 1 else stereo
             if sample_fmt == pa.paInt32:
-                out_bytes = (np.clip(data, -1.0, 1.0) * 2147483647.0).astype(np.int32).tobytes()
+                out_bytes = np.ascontiguousarray(np.clip(data, -1.0, 1.0) * 2147483647.0, dtype=np.int32).tobytes()
             elif sample_fmt == pa.paInt16:
-                out_bytes = (np.clip(data, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+                out_bytes = np.ascontiguousarray(np.clip(data, -1.0, 1.0) * 32767.0, dtype=np.int16).tobytes()
             else:
-                out_bytes = data.astype(np.float32).tobytes()
+                out_bytes = np.ascontiguousarray(data, dtype=np.float32).tobytes()
             return (out_bytes, pa.paContinue)
         return callback
 
     def _mix_loop(self):
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.SetThreadPriority(k32.GetCurrentThread(), 2)  # THREAD_PRIORITY_HIGHEST
+        except Exception:
+            pass
+
         block_sec = float(self.block_size) / self.sample_rate
+        bus_accum = [np.zeros((self.block_size, 2), dtype=np.float32) for _ in range(TOTAL_BUSES)]
+        reverb_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
+        delay_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
+        ext1_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
+        ext2_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
+
         next_time = time.perf_counter()
 
         while self.running:
             fx = self.state_mgr.fx
             any_solo = any(s.solo for s in self.state_mgr.strips)
 
-            bus_accum = [np.zeros((self.block_size, 2), dtype=np.float32) for _ in range(TOTAL_BUSES)]
-            reverb_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
-            delay_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
-            ext1_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
-            ext2_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
+            for ba in bus_accum:
+                ba.fill(0.0)
+            reverb_send_sum.fill(0.0)
+            delay_send_sum.fill(0.0)
+            ext1_send_sum.fill(0.0)
+            ext2_send_sum.fill(0.0)
 
             # 1. Process all 8 Input Strips
             for s in self.state_mgr.strips:
@@ -1075,9 +1273,15 @@ class AudioEngine:
                             if flt.active:
                                 bus_data = flt.process(bus_data)
 
-                    # Bus Gain Fader
+                    # Bus Gain Fader (smoothly ramped to prevent zipper noise)
                     lin = 10.0 ** (b.gain_db / 20.0) if b.gain_db > -59.5 else 0.0
-                    bus_data *= lin
+                    prev_lin = self._prev_bus_gains[bid]
+                    if abs(lin - prev_lin) > 1e-4:
+                        ramp = np.linspace(prev_lin, lin, len(bus_data), dtype=np.float32)[:, np.newaxis]
+                        bus_data *= ramp
+                    elif abs(lin - 1.0) > 1e-5:
+                        bus_data *= lin
+                    self._prev_bus_gains[bid] = lin
 
                     # Master Bus Brickwall Limiter
                     if b.limiter_enabled:
@@ -1108,11 +1312,12 @@ class AudioEngine:
                     self.bridge.send_bus_audio(self.bridge_out_buses[bid], bus_data)
 
             next_time += block_sec
-            sleep_t = next_time - time.perf_counter()
-            if sleep_t > 0.0005:
-                time.sleep(sleep_t)
-            else:
-                next_time = time.perf_counter()
+            now = time.perf_counter()
+            sleep_t = next_time - now
+            if sleep_t < -0.060:
+                next_time = now
+            elif sleep_t > 0.0012:
+                time.sleep(sleep_t - 0.0006)
 
     def _process_strip(self, block: np.ndarray, s) -> Tuple[np.ndarray, np.ndarray]:
         sid = s.id
@@ -1249,13 +1454,25 @@ class AudioEngine:
 
         pre_fader = block
         lin_gain = 10.0 ** (s.gain_db / 20.0) if s.gain_db > -59.5 else 0.0
-        angle = (float(np.clip(pan_val, -1.0, 1.0)) + 1.0) * 0.25 * np.pi
-        g_l = float(np.cos(angle) * 1.41421356 * lin_gain)
-        g_r = float(np.sin(angle) * 1.41421356 * lin_gain)
+        prev_gain = self._prev_strip_gains[sid]
+        self._prev_strip_gains[sid] = lin_gain
+
+        if abs(pan_val) > 0.01:
+            angle = (float(np.clip(pan_val, -1.0, 1.0)) + 1.0) * 0.25 * np.pi
+            pan_l = float(np.cos(angle) * 1.41421356)
+            pan_r = float(np.sin(angle) * 1.41421356)
+        else:
+            pan_l = 1.0
+            pan_r = 1.0
 
         post_fader = np.empty_like(block)
-        post_fader[:, 0] = block[:, 0] * g_l
-        post_fader[:, 1] = block[:, 1] * g_r
+        if abs(lin_gain - prev_gain) > 1e-4:
+            ramp = np.linspace(prev_gain, lin_gain, len(block), dtype=np.float32)
+            post_fader[:, 0] = block[:, 0] * (ramp * pan_l)
+            post_fader[:, 1] = block[:, 1] * (ramp * pan_r)
+        else:
+            post_fader[:, 0] = block[:, 0] * (lin_gain * pan_l)
+            post_fader[:, 1] = block[:, 1] * (lin_gain * pan_r)
         return pre_fader, post_fader
 
     def _update_meter(self, block: np.ndarray, peak_pair: List[float], rms_pair: List[float],

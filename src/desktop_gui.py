@@ -557,7 +557,7 @@ class DesktopMixerApp:
         hw_info.bind("<B1-Motion>", self._do_drag)
         hw_info.bind("<ButtonRelease-1>", self._end_drag)
 
-        lbl_hw_hdr = tk.Label(hw_info, text="HARDWARE OUT   48kHz | 256", font=("Segoe UI", self._f(7), "bold"),
+        lbl_hw_hdr = tk.Label(hw_info, text="HARDWARE OUT   48kHz | 480", font=("Segoe UI", self._f(7), "bold"),
                               fg="#9cb4cc", bg=VM_BG_TOPBAR, anchor="w")
         lbl_hw_hdr.place(x=self._s(2), y=1)
         lbl_hw_hdr.bind("<Button-1>", self._start_drag)
@@ -1209,7 +1209,7 @@ class DesktopMixerApp:
         bar.pack_propagate(False)
 
         self.lbl_status_l = tk.Label(
-            bar, text=f"  ● OpenMixer {APP_VERSION_TAG} Active  |  48000 Hz · 5.3 ms",
+            bar, text=f"  ● OpenMixer {APP_VERSION_TAG} Active  |  48000 Hz · 10 ms",
             font=("Segoe UI", self._f(7)), fg=VM_MINT, bg="#1d2732"
         )
         self.lbl_status_l.pack(side=tk.LEFT)
