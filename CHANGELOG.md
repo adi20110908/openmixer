@@ -1,0 +1,38 @@
+# OpenMixer Potato — Changelog
+
+## v0.6 (2026-11-26)
+- **Built-In Native x64 Unidirectional Audio Service (`OpenMixerAudio` / `OpenMixerAudioService.exe`):** Replaced third-party `VirtualCables.exe` with OpenMixer's own native C# x64 USB Audio 2.0 service (`VID_FFFF&PID_D001..D006`) over Microsoft WHQL-signed `usbip-win2` + Windows in-box `usbaudio2.sys`.
+- **Clean Single-Direction Endpoints in Windows Sound Settings ("Gépház"):**
+  - **Playback / Hangszórók ONLY (Zero Microphones):** `OpenMixer Input`, `OpenMixer Aux Input`, `OpenMixer VAIO3 Input` (Apps play audio into OpenMixer; captured via low-latency `127.0.0.1:32410` UDP bridge instead of WASAPI loopback).
+  - **Recording / Mikrofon ONLY (Zero Speakers):** `OpenMixer B1`, `OpenMixer B2`, `OpenMixer B3` (Mixed virtual bus outputs sent directly from `OpenMixer.exe` to Discord/OBS/games over UDP -> USB/IP ISO IN).
+  - Physical hardware buses `A1–A5` remain clean hardware outputs (speakers/headphones).
+- **First-Launch & Post-Boot Code-43 (`USB\VID_0000&PID_0000`) Self-Healing:**
+  - Automatically detects and resets wedged `ROOT\USB\0001` USB/IP hub states via `pnputil /restart-device` inside `OpenMixer_Setup_v0.6.exe` AND inside the `OpenMixerAudio` Windows Service startup watchdog.
+  - Strictly paces port attaches `1-1..1-6` **one-by-one** (`zero-copy` mode) waiting for Windows PnP confirmation after each cable, preventing the cold-boot burst enumeration failures that caused `OpenMixer Ports: 0/6`.
+  - Automatically schedules multi-stage background port rescans at startup (`5s / 12s / 22s / 35s`) in `OpenMixer.exe` and migrates legacy bidirectional/Voicemeeter bindings safely while preserving `openmixer_config.json`.
+- **Automated GitHub Sync & Release Pipeline (`tools/publish_release.py`):** Added GitHub repository configuration and release asset publisher for `OpenMixer.exe` and `OpenMixer_Setup_vX.Y.exe`.
+
+## v0.5 (2026-11-26)
+- **Strict Driver Integrity Verification & Clean Repair (`usbip2_ude` + `usbip2_filter`):** `OpenMixer_Setup_v0.5.exe` now verifies both `usbip2_ude` and `usbip2_filter.sys` (`sc query` + `pnputil /enum-drivers`). If `usbip2_filter.sys` is missing (which caused `0.0` silence in Windows USB audio streams), Setup cleanly uninstalls the broken USB/IP package, reinstalls WHQL `USBip-0.9.8.1-x64.exe`, and enforces a clean 1-time reboot.
+- **Paced 1-by-1 6-Port Attach & Code-43 / `0x88890008` Self-Healing:** Replaced unpaced simultaneous attach with paced per-cable PnP attach + retry logic (`1-1`..`1-6`) both in `OpenMixer_Setup_v0.5.exe` and via a persistent `SYSTEM` Scheduled Task (`OpenMixerPortSync`) at Windows boot.
+- **Built-In Headless 6/6 WASAPI & Audio Pass-Through Verifier (`OpenMixer.exe --verify-ports`):** Verifies all 6 playback & recording endpoints via `IAudioClient.GetMixFormat()` (`48000 Hz 2ch`) and runs a live inaudible `-36 dB` loopback audio pass-through check after setup when drivers are active.
+- **Ghost Device Filtering & Multi-Stage Boot Rescan:** Filters corrupt `0 Hz` ghost WASAPI endpoints in `audio_engine.py`, shows missing-driver health diagnostics in the status bar, and retries boot-time port scans at `8s / 18s / 30s` under `--autostart`.
+
+## v0.4 (2026-11-26)
+- **Windows Auto-Start on Boot Option in `OpenMixer_Setup_v0.4.exe`:** Added a dedicated checkbox ("Indítás automatikusan a Windows bekapcsolásakor") in the installer/updater to register/unregister `OpenMixerPotato` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`OpenMixer.exe --autostart`) and clean up the startup entry automatically via `Uninstall.bat`.
+- **Boot-Time Virtual Port Rescan (`--autostart`):** When launched automatically at Windows startup, OpenMixer schedules a delayed port check (`8 s`) and cleanly re-scans if the `VirtualCables` service was still attaching the 6 OpenMixer ports during login.
+
+## v0.3 (2026-11-25)
+- **Automated Driver & 6-Port Setup Inside `OpenMixer_Setup_v0.3.exe`:** Moved 100% of WHQL `usbip-win2` driver and `VirtualCables` Windows service installation directly into `OpenMixer_Setup_v0.3.exe` (elevated via UAC), removing all in-app driver installation wizards and menus (`PORTS` button removed from the mixer console).
+- **Fixed Windows Sound Settings Freeze & Reboot Guard:** Changed virtual cable latency from `12 ms` to the stable `40 ms` default, added USB 3.0 Root Hub `DN_NEED_RESTART` / `usbip2_filter` checks so the setup never starts the virtual USB audio service before the required 1-time Windows reboot completes, and prompts cleanly with an **`Újraindítás most`** button when a reboot is needed.
+- **WASAPI-Only OpenMixer Port Binding & Audio Stream Hardening:** Fixed `detect_openmixer_ports()` and `resolve_device_id()` so OpenMixer virtual ports only bind via Windows WASAPI (never stale MME fallbacks), added multi-format (`Float32` / `Int32` / `Int16`, `48000 Hz`) stream open fallback, and accurate error reporting.
+- **Fixed Frozen Live Media Control (`OpenMixer.exe`):** Bundled `winrt/__pyinstaller/hook-winrt.py` and full WinRT projection tables/namespaces (`_table.pywinrt`, `winrt.windows.foundation.collections`, `winrt.windows.storage.streams`, `winrt.system`) so Spotify / YouTube / Opera / Edge SMTC integration works natively inside the standalone `.exe`.
+
+## v0.2 (2026-11-25)
+- **Dedicated OpenMixer Virtual Audio Ports:** Added OpenMixer's own independent Windows Playback & Recording endpoints: `OpenMixer Input`, `OpenMixer Aux Input`, `OpenMixer VAIO3 Input`, `OpenMixer B1`, `OpenMixer B2`, `OpenMixer B3` — no Voicemeeter required!
+- **Independent Bus Outputs:** Every Virtual Bus (`B1`–`B3`) auto-binds to its own dedicated `OpenMixer B1/B2/B3` virtual microphone port, while `A1`–`A5` independently target physical hardware outputs.
+- **Built-in Live Media Controller in Cassette Deck:** Automatically detects active Windows media playback (Spotify, YouTube/Opera/Chrome/Edge, VLC, etc. via Windows SMTC WinRT), displays live track title, artist, progress bar, animated reels, and enables direct Skip Previous / Skip Next / Play-Pause / Stop right from the Cassette Deck!
+- **Project & Installer Versioning (`v0.2`):** Unified version tracking (`src/version.py`, `VERSION`), versioned `OpenMixer_Setup_v0.2.exe`, and automatic update detection with `openmixer_config.json` and `Recordings/` preservation.
+
+## v0.1 (2026-11-25)
+- Initial standalone `OpenMixer.exe` & `setup.exe` release with clean frameless Voicemeeter Potato UI, 8×8 matrix routing, IntelliPan, Comp/Gate/Denoiser, 6-Band EQ, Special FX (Reverb/Delay), External FX, Cassette WAV Player/Recorder, VBAN, and live Windows per-app volume mixer.

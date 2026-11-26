@@ -1,0 +1,21 @@
+# Build & Packaging Artifacts (Published via GitHub Releases)
+build/
+dist/
+*.spec
+__pycache__/
+*.py[cod]
+*.exe
+!assets/openmixer.ico
+
+# Local User Config & Logs
+openmixer_config.json
+*.bak
+Recordings/
+*.log
+port_verify*.json
+__tmp_*.json
+.freebuff/
+
+# Large Third-Party Redistributable Installers
+drivers/usbip/*.exe
+drivers/virtualcables/

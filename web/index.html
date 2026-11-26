@@ -1,0 +1,788 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>OpenMixer Potato - Virtual Audio Console</title>
+    <style>
+        :root {
+            --bg-dark: #12151a;
+            --panel-bg: #1a1e24;
+            --strip-bg: #222730;
+            --strip-header-hw: #2b394e;
+            --strip-header-virt: #3e324e;
+            --bus-header: #34483e;
+            --border-color: #2f3642;
+            --accent-blue: #3b82f6;
+            --accent-green: #10b981;
+            --accent-red: #ef4444;
+            --accent-yellow: #f59e0b;
+            --meter-bg: #0f172a;
+            --text-main: #f1f5f9;
+            --text-dim: #94a3b8;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            user-select: none;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        }
+
+        body {
+            background-color: var(--bg-dark);
+            color: var(--text-main);
+            overflow-x: auto;
+            overflow-y: hidden;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+
+        /* Top Header Navigation */
+        header {
+            background-color: var(--panel-bg);
+            border-bottom: 2px solid var(--border-color);
+            padding: 8px 16px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            min-height: 48px;
+        }
+
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        .brand h1 {
+            font-size: 1.15rem;
+            font-weight: 800;
+            letter-spacing: 1px;
+            text-transform: uppercase;
+            color: #60a5fa;
+        }
+
+        .badge {
+            background-color: #2563eb;
+            color: #fff;
+            padding: 2px 8px;
+            font-size: 0.7rem;
+            border-radius: 4px;
+            font-weight: bold;
+        }
+
+        .status-bar {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+            font-size: 0.8rem;
+            color: var(--text-dim);
+        }
+
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background-color: var(--accent-red);
+            display: inline-block;
+        }
+
+        .status-dot.connected {
+            background-color: var(--accent-green);
+            box-shadow: 0 0 8px rgba(16, 185, 129, 0.6);
+        }
+
+        /* Mixer Canvas Workspace */
+        .mixer-container {
+            display: flex;
+            flex: 1;
+            padding: 10px;
+            gap: 8px;
+            overflow-x: auto;
+            overflow-y: auto;
+        }
+
+        .strips-section, .buses-section {
+            display: flex;
+            gap: 8px;
+        }
+
+        .divider {
+            width: 2px;
+            background-color: var(--border-color);
+            margin: 0 4px;
+        }
+
+        /* Channel Strip Box */
+        .channel-strip {
+            width: 140px;
+            background-color: var(--strip-bg);
+            border: 1px solid var(--border-color);
+            border-radius: 6px;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.3);
+        }
+
+        .strip-header {
+            padding: 6px 8px;
+            font-size: 0.72rem;
+            font-weight: bold;
+            text-align: center;
+            letter-spacing: 0.5px;
+            border-bottom: 1px solid var(--border-color);
+        }
+
+        .hw-in .strip-header { background-color: var(--strip-header-hw); }
+        .virt-in .strip-header { background-color: var(--strip-header-virt); }
+        .bus-out .strip-header { background-color: var(--bus-header); }
+
+        .device-selector {
+            padding: 4px 6px;
+            background: #15181e;
+            border-bottom: 1px solid var(--border-color);
+        }
+
+        .device-selector select {
+            width: 100%;
+            background: #252b36;
+            color: #cbd5e1;
+            border: 1px solid #334155;
+            font-size: 0.68rem;
+            padding: 3px;
+            border-radius: 4px;
+            outline: none;
+        }
+
+        /* Strip Controls Area */
+        .strip-body {
+            padding: 8px 6px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            flex: 1;
+        }
+
+        /* Fader & Dual Meter Section */
+        .fader-meter-group {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            gap: 6px;
+            height: 180px;
+            background: #181c23;
+            border-radius: 4px;
+            padding: 4px;
+            border: 1px solid #232934;
+        }
+
+        /* Dual VU Meter Bars */
+        .meter-container {
+            display: flex;
+            gap: 2px;
+            height: 100%;
+            width: 24px;
+            background: var(--meter-bg);
+            border-radius: 2px;
+            padding: 2px;
+            position: relative;
+        }
+
+        .meter-bar {
+            flex: 1;
+            background: #000;
+            display: flex;
+            flex-direction: column-reverse;
+            position: relative;
+            border-radius: 1px;
+            overflow: hidden;
+        }
+
+        .meter-fill {
+            width: 100%;
+            height: 0%;
+            background: linear-gradient(to top, #10b981 0%, #10b981 70%, #f59e0b 85%, #ef4444 100%);
+            transition: height 0.04s ease-out;
+        }
+
+        .clip-led {
+            position: absolute;
+            top: 2px;
+            left: 2px;
+            right: 2px;
+            height: 4px;
+            background: #334155;
+            border-radius: 1px;
+        }
+
+        .clip-led.active {
+            background: #ef4444;
+            box-shadow: 0 0 6px #ef4444;
+        }
+
+        /* Vertical Slider */
+        .fader-wrapper {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            height: 100%;
+            width: 38px;
+        }
+
+        input[type=range].vertical-fader {
+            writing-mode: vertical-lr;
+            direction: rtl;
+            appearance: slider-vertical;
+            width: 26px;
+            height: 145px;
+            cursor: pointer;
+        }
+
+        .fader-readout {
+            font-size: 0.7rem;
+            color: #38bdf8;
+            font-family: monospace;
+            margin-top: 4px;
+        }
+
+        /* Panning Slider */
+        .pan-control {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 2px;
+        }
+
+        .pan-control label {
+            font-size: 0.65rem;
+            color: var(--text-dim);
+        }
+
+        .pan-slider {
+            width: 100%;
+            height: 14px;
+            cursor: pointer;
+        }
+
+        /* Buttons (Mute / Solo) */
+        .btn-row {
+            display: flex;
+            gap: 4px;
+        }
+
+        .btn {
+            flex: 1;
+            padding: 5px 0;
+            font-size: 0.68rem;
+            font-weight: 800;
+            text-align: center;
+            border-radius: 4px;
+            cursor: pointer;
+            border: 1px solid #334155;
+            background: #272f3d;
+            color: #cbd5e1;
+            transition: all 0.1s ease;
+        }
+
+        .btn:hover {
+            filter: brightness(1.2);
+        }
+
+        .btn-mute.active {
+            background-color: var(--accent-red);
+            color: white;
+            border-color: #b91c1c;
+            box-shadow: 0 0 6px rgba(239, 68, 68, 0.6);
+        }
+
+        .btn-solo.active {
+            background-color: var(--accent-yellow);
+            color: #000;
+            border-color: #d97706;
+            box-shadow: 0 0 6px rgba(245, 158, 11, 0.6);
+        }
+
+        /* Bus Routing Matrix Buttons */
+        .routing-matrix {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 3px;
+        }
+
+        .route-btn {
+            padding: 3px 0;
+            font-size: 0.62rem;
+            font-weight: 700;
+            text-align: center;
+            background: #1b2029;
+            border: 1px solid #334155;
+            border-radius: 3px;
+            color: #64748b;
+            cursor: pointer;
+        }
+
+        .route-btn.active {
+            background: #2563eb;
+            color: #ffffff;
+            border-color: #60a5fa;
+            box-shadow: 0 0 4px rgba(37, 99, 235, 0.5);
+        }
+
+        /* Strip DSP Drawer Button */
+        .dsp-toggle {
+            font-size: 0.64rem;
+            padding: 3px;
+            text-align: center;
+            background: #1c222d;
+            border: 1px solid #334155;
+            border-radius: 3px;
+            color: #94a3b8;
+            cursor: pointer;
+        }
+
+        .dsp-toggle:hover {
+            color: #38bdf8;
+            border-color: #38bdf8;
+        }
+
+        /* DSP Modal / Drawer */
+        .dsp-panel {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            width: 320px;
+            background: #181d26;
+            border: 2px solid #334155;
+            border-radius: 8px;
+            padding: 14px;
+            box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.8);
+            z-index: 100;
+            display: none;
+        }
+
+        .dsp-panel.open {
+            display: block;
+        }
+
+        .dsp-panel h3 {
+            font-size: 0.9rem;
+            color: #60a5fa;
+            margin-bottom: 12px;
+            display: flex;
+            justify-content: space-between;
+        }
+
+        .dsp-row {
+            margin-bottom: 10px;
+            font-size: 0.75rem;
+        }
+
+        .dsp-row label {
+            display: flex;
+            justify-content: space-between;
+            color: #cbd5e1;
+            margin-bottom: 4px;
+        }
+
+        .dsp-slider {
+            width: 100%;
+        }
+    </style>
+</head>
+<body>
+
+<header>
+    <div class="brand">
+        <h1>OpenMixer Potato</h1>
+        <span class="badge">PRO OPEN DSP</span>
+    </div>
+    <div class="status-bar">
+        <div><span id="conn-dot" class="status-dot"></span> <span id="conn-status">Connecting to Audio Engine...</span></div>
+        <div>Format: <strong>48000 Hz, 32-bit Float</strong></div>
+        <div>Engine Latency: <strong>5.3 ms (256 samples)</strong></div>
+        <button onclick="resetDefaults()" style="padding: 3px 8px; font-size: 0.75rem; background: #334155; color: white; border: none; border-radius: 4px; cursor: pointer;">Reset Mixer</button>
+    </div>
+</header>
+
+<div class="mixer-container">
+    <!-- 8 INPUT STRIPS (5 PHYSICAL + 3 VIRTUAL) -->
+    <div class="strips-section" id="strips-container"></div>
+
+    <div class="divider"></div>
+
+    <!-- 8 OUTPUT BUSES (5 PHYSICAL A1-A5 + 3 VIRTUAL B1-B3) -->
+    <div class="buses-section" id="buses-container"></div>
+</div>
+
+<!-- DSP Quick Edit Panel -->
+<div class="dsp-panel" id="dsp-drawer">
+    <h3 id="dsp-title">STRIP DSP RACK <span onclick="closeDsp()" style="cursor: pointer; color: #94a3b8;">&times;</span></h3>
+    <div class="dsp-row">
+        <label>
+            <span>Noise Gate</span>
+            <input type="checkbox" id="dsp-gate-enable" onchange="updateDsp()">
+        </label>
+        <label>Threshold: <span id="dsp-gate-val">-50 dB</span></label>
+        <input type="range" class="dsp-slider" id="dsp-gate-thresh" min="-80" max="-20" step="1" oninput="updateDsp()">
+    </div>
+    <hr style="border-color: #262d3a; margin: 10px 0;">
+    <div class="dsp-row">
+        <label>
+            <span>Vocal Compressor</span>
+            <input type="checkbox" id="dsp-comp-enable" onchange="updateDsp()">
+        </label>
+        <label>Threshold: <span id="dsp-comp-val">-18 dB</span></label>
+        <input type="range" class="dsp-slider" id="dsp-comp-thresh" min="-40" max="0" step="1" oninput="updateDsp()">
+        <label style="margin-top: 6px;">Ratio: <span id="dsp-comp-ratio-val">3.0:1</span></label>
+        <input type="range" class="dsp-slider" id="dsp-comp-ratio" min="1" max="8" step="0.5" oninput="updateDsp()">
+    </div>
+    <hr style="border-color: #262d3a; margin: 10px 0;">
+    <div class="dsp-row">
+        <label>Parametric Mid EQ (1 kHz)</label>
+        <label>Gain: <span id="dsp-eq-val">0 dB</span></label>
+        <input type="range" class="dsp-slider" id="dsp-eq-mid" min="-12" max="12" step="0.5" oninput="updateDsp()">
+    </div>
+</div>
+
+<script>
+    const WS_URL = `ws://${window.location.hostname || "localhost"}:8255`;
+    let ws = null;
+    let currentState = null;
+    let availableDevices = { inputs: [], outputs: [] };
+    let activeDspStrip = null;
+
+    const BUS_NAMES = ["A1", "A2", "A3", "A4", "A5", "B1", "B2", "B3"];
+
+    function initWebSocket() {
+        ws = new WebSocket(WS_URL);
+
+        ws.onopen = () => {
+            document.getElementById("conn-dot").classList.add("connected");
+            document.getElementById("conn-status").textContent = "Audio Engine Connected";
+        };
+
+        ws.onclose = () => {
+            document.getElementById("conn-dot").classList.remove("connected");
+            document.getElementById("conn-status").textContent = "Engine Disconnected (Reconnecting...)";
+            setTimeout(initWebSocket, 1500);
+        };
+
+        ws.onmessage = (event) => {
+            try {
+                const msg = JSON.parse(event.data);
+                if (msg.type === "INIT_STATE") {
+                    currentState = msg.state;
+                    availableDevices = msg.devices;
+                    buildMixerUI();
+                } else if (msg.type === "STATE_UPDATE") {
+                    currentState = msg.state;
+                    syncControls();
+                } else if (msg.type === "METER_FRAME") {
+                    updateMeters(msg.telemetry);
+                }
+            } catch (e) {
+                console.error("WS Parse Error:", e);
+            }
+        };
+    }
+
+    function sendCmd(cmd) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify(cmd));
+        }
+    }
+
+    function buildMixerUI() {
+        const stripsContainer = document.getElementById("strips-container");
+        const busesContainer = document.getElementById("buses-container");
+
+        stripsContainer.innerHTML = "";
+        busesContainer.innerHTML = "";
+
+        // Build 8 Input Strips
+        currentState.strips.forEach((s) => {
+            const isVirt = s.id >= 5;
+            const el = document.createElement("div");
+            el.className = `channel-strip ${isVirt ? "virt-in" : "hw-in"}`;
+            el.id = `strip-${s.id}`;
+
+            // Build Device Options
+            let devOptions = `<option value="">[Disconnected]</option>`;
+            availableDevices.inputs.forEach((d) => {
+                const selected = s.device_id === d.id ? "selected" : "";
+                devOptions += `<option value="${d.id}" ${selected}>${d.name}</option>`;
+            });
+
+            // Bus routing buttons
+            let routeButtons = "";
+            BUS_NAMES.forEach((bName, bIdx) => {
+                const active = s.routing[bIdx] ? "active" : "";
+                routeButtons += `<div class="route-btn ${active}" id="route-${s.id}-${bIdx}" onclick="toggleRoute(${s.id}, ${bIdx})">${bName}</div>`;
+            });
+
+            el.innerHTML = `
+                <div class="strip-header">${s.name}</div>
+                <div class="device-selector">
+                    <select onchange="assignStripDevice(${s.id}, this.value)">${devOptions}</select>
+                </div>
+                <div class="strip-body">
+                    <div class="fader-meter-group">
+                        <div class="meter-container">
+                            <div class="clip-led" id="strip-clip-l-${s.id}"></div>
+                            <div class="meter-bar"><div class="meter-fill" id="strip-meter-l-${s.id}"></div></div>
+                        </div>
+                        <div class="meter-container">
+                            <div class="clip-led" id="strip-clip-r-${s.id}"></div>
+                            <div class="meter-bar"><div class="meter-fill" id="strip-meter-r-${s.id}"></div></div>
+                        </div>
+                        <div class="fader-wrapper">
+                            <input type="range" class="vertical-fader" id="strip-fader-${s.id}" min="-60" max="12" step="0.5" value="${s.gain_db}"
+                                   oninput="onStripFaderChange(${s.id}, this.value)" ondblclick="resetFader(${s.id})">
+                            <span class="fader-readout" id="strip-readout-${s.id}">${s.gain_db >= 0 ? "+" : ""}${s.gain_db.toFixed(1)}dB</span>
+                        </div>
+                    </div>
+                    <div class="pan-control">
+                        <label>PAN: <span id="strip-pan-val-${s.id}">${s.pan === 0 ? "C" : s.pan.toFixed(2)}</span></label>
+                        <input type="range" class="pan-slider" id="strip-pan-${s.id}" min="-1" max="1" step="0.05" value="${s.pan}"
+                               oninput="onStripPanChange(${s.id}, this.value)" ondblclick="resetPan(${s.id})">
+                    </div>
+                    <div class="btn-row">
+                        <div class="btn btn-mute ${s.mute ? "active" : ""}" id="strip-mute-${s.id}" onclick="toggleStripMute(${s.id})">MUTE</div>
+                        <div class="btn btn-solo ${s.solo ? "active" : ""}" id="strip-solo-${s.id}" onclick="toggleStripSolo(${s.id})">SOLO</div>
+                    </div>
+                    <div class="routing-matrix">${routeButtons}</div>
+                    <div class="dsp-toggle" onclick="openDsp(${s.id})">DSP RACK</div>
+                </div>
+            `;
+            stripsContainer.appendChild(el);
+        });
+
+        // Build 8 Output Buses
+        currentState.buses.forEach((b) => {
+            const el = document.createElement("div");
+            el.className = "channel-strip bus-out";
+            el.id = `bus-${b.id}`;
+
+            let devOptions = `<option value="">[Disconnected]</option>`;
+            availableDevices.outputs.forEach((d) => {
+                const selected = b.device_id === d.id ? "selected" : "";
+                devOptions += `<option value="${d.id}" ${selected}>${d.name}</option>`;
+            });
+
+            el.innerHTML = `
+                <div class="strip-header">${b.name}</div>
+                <div class="device-selector">
+                    <select onchange="assignBusDevice(${b.id}, this.value)">${devOptions}</select>
+                </div>
+                <div class="strip-body">
+                    <div class="fader-meter-group">
+                        <div class="meter-container">
+                            <div class="clip-led" id="bus-clip-l-${b.id}"></div>
+                            <div class="meter-bar"><div class="meter-fill" id="bus-meter-l-${b.id}"></div></div>
+                        </div>
+                        <div class="meter-container">
+                            <div class="clip-led" id="bus-clip-r-${b.id}"></div>
+                            <div class="meter-bar"><div class="meter-fill" id="bus-meter-r-${b.id}"></div></div>
+                        </div>
+                        <div class="fader-wrapper">
+                            <input type="range" class="vertical-fader" id="bus-fader-${b.id}" min="-60" max="12" step="0.5" value="${b.gain_db}"
+                                   oninput="onBusFaderChange(${b.id}, this.value)" ondblclick="resetBusFader(${b.id})">
+                            <span class="fader-readout" id="bus-readout-${b.id}">${b.gain_db >= 0 ? "+" : ""}${b.gain_db.toFixed(1)}dB</span>
+                        </div>
+                    </div>
+                    <div class="btn-row">
+                        <div class="btn btn-mute ${b.mute ? "active" : ""}" id="bus-mute-${b.id}" onclick="toggleBusMute(${b.id})">MUTE</div>
+                    </div>
+                    <div style="font-size: 0.65rem; text-align: center; color: #10b981; background: #13221b; padding: 4px; border-radius: 4px; border: 1px solid #1e3a2b;">
+                        LIMITER ACTIVE
+                    </div>
+                </div>
+            `;
+            busesContainer.appendChild(el);
+        });
+    }
+
+    function syncControls() {
+        if (!currentState) return;
+        currentState.strips.forEach((s) => {
+            document.getElementById(`strip-fader-${s.id}`).value = s.gain_db;
+            document.getElementById(`strip-readout-${s.id}`).textContent = (s.gain_db >= 0 ? "+" : "") + s.gain_db.toFixed(1) + "dB";
+            document.getElementById(`strip-pan-${s.id}`).value = s.pan;
+            document.getElementById(`strip-pan-val-${s.id}`).textContent = s.pan === 0 ? "C" : s.pan.toFixed(2);
+            document.getElementById(`strip-mute-${s.id}`).className = `btn btn-mute ${s.mute ? "active" : ""}`;
+            document.getElementById(`strip-solo-${s.id}`).className = `btn btn-solo ${s.solo ? "active" : ""}`;
+
+            s.routing.forEach((routed, bIdx) => {
+                const btn = document.getElementById(`route-${s.id}-${bIdx}`);
+                if (btn) btn.className = `route-btn ${routed ? "active" : ""}`;
+            });
+        });
+
+        currentState.buses.forEach((b) => {
+            document.getElementById(`bus-fader-${b.id}`).value = b.gain_db;
+            document.getElementById(`bus-readout-${b.id}`).textContent = (b.gain_db >= 0 ? "+" : "") + b.gain_db.toFixed(1) + "dB";
+            document.getElementById(`bus-mute-${b.id}`).className = `btn btn-mute ${b.mute ? "active" : ""}`;
+        });
+    }
+
+    function updateMeters(telemetry) {
+        if (!telemetry) return;
+
+        telemetry.strips.forEach((m, i) => {
+            const fillL = document.getElementById(`strip-meter-l-${i}`);
+            const fillR = document.getElementById(`strip-meter-r-${i}`);
+            const clipL = document.getElementById(`strip-clip-l-${i}`);
+            const clipR = document.getElementById(`strip-clip-r-${i}`);
+
+            if (fillL && fillR) {
+                fillL.style.height = `${Math.min(100, m.peak_l * 100)}%`;
+                fillR.style.height = `${Math.min(100, m.peak_r * 100)}%`;
+            }
+            if (clipL && clipR) {
+                clipL.className = `clip-led ${m.clip_l ? "active" : ""}`;
+                clipR.className = `clip-led ${m.clip_r ? "active" : ""}`;
+            }
+        });
+
+        telemetry.buses.forEach((m, b) => {
+            const fillL = document.getElementById(`bus-meter-l-${b}`);
+            const fillR = document.getElementById(`bus-meter-r-${b}`);
+            const clipL = document.getElementById(`bus-clip-l-${b}`);
+            const clipR = document.getElementById(`bus-clip-r-${b}`);
+
+            if (fillL && fillR) {
+                fillL.style.height = `${Math.min(100, m.peak_l * 100)}%`;
+                fillR.style.height = `${Math.min(100, m.peak_r * 100)}%`;
+            }
+            if (clipL && clipR) {
+                clipL.className = `clip-led ${m.clip_l ? "active" : ""}`;
+                clipR.className = `clip-led ${m.clip_r ? "active" : ""}`;
+            }
+        });
+    }
+
+    /* Actions */
+    function onStripFaderChange(stripId, val) {
+        val = parseFloat(val);
+        document.getElementById(`strip-readout-${stripId}`).textContent = (val >= 0 ? "+" : "") + val.toFixed(1) + "dB";
+        sendCmd({ action: "SET_STRIP_GAIN", strip_id: stripId, gain_db: val });
+    }
+
+    function resetFader(stripId) {
+        onStripFaderChange(stripId, 0.0);
+        document.getElementById(`strip-fader-${stripId}`).value = 0.0;
+    }
+
+    function onStripPanChange(stripId, val) {
+        val = parseFloat(val);
+        document.getElementById(`strip-pan-val-${stripId}`).textContent = val === 0 ? "C" : val.toFixed(2);
+        sendCmd({ action: "SET_STRIP_PAN", strip_id: stripId, pan: val });
+    }
+
+    function resetPan(stripId) {
+        onStripPanChange(stripId, 0.0);
+        document.getElementById(`strip-pan-${stripId}`).value = 0.0;
+    }
+
+    function toggleStripMute(stripId) {
+        const cur = currentState.strips[stripId].mute;
+        sendCmd({ action: "SET_STRIP_MUTE", strip_id: stripId, mute: !cur });
+    }
+
+    function toggleStripSolo(stripId) {
+        const cur = currentState.strips[stripId].solo;
+        sendCmd({ action: "SET_STRIP_SOLO", strip_id: stripId, solo: !cur });
+    }
+
+    function toggleRoute(stripId, busId) {
+        const cur = currentState.strips[stripId].routing[busId];
+        sendCmd({ action: "SET_ROUTING", strip_id: stripId, bus_id: busId, enabled: !cur });
+    }
+
+    function onBusFaderChange(busId, val) {
+        val = parseFloat(val);
+        document.getElementById(`bus-readout-${busId}`).textContent = (val >= 0 ? "+" : "") + val.toFixed(1) + "dB";
+        sendCmd({ action: "SET_BUS_GAIN", bus_id: busId, gain_db: val });
+    }
+
+    function resetBusFader(busId) {
+        onBusFaderChange(busId, 0.0);
+        document.getElementById(`bus-fader-${busId}`).value = 0.0;
+    }
+
+    function toggleBusMute(busId) {
+        const cur = currentState.buses[busId].mute;
+        sendCmd({ action: "SET_BUS_MUTE", bus_id: busId, mute: !cur });
+    }
+
+    function assignStripDevice(stripId, val) {
+        const devId = val === "" ? null : parseInt(val);
+        sendCmd({ action: "ASSIGN_STRIP_DEVICE", strip_id: stripId, device_id: devId });
+    }
+
+    function assignBusDevice(busId, val) {
+        const devId = val === "" ? null : parseInt(val);
+        sendCmd({ action: "ASSIGN_BUS_DEVICE", bus_id: busId, device_id: devId });
+    }
+
+    /* DSP Rack */
+    function openDsp(stripId) {
+        activeDspStrip = stripId;
+        const s = currentState.strips[stripId];
+        document.getElementById("dsp-title").innerHTML = `${s.name} - DSP RACK <span onclick="closeDsp()" style="cursor: pointer; color: #94a3b8;">&times;</span>`;
+        document.getElementById("dsp-gate-enable").checked = s.gate_enabled;
+        document.getElementById("dsp-gate-thresh").value = s.gate_threshold_db;
+        document.getElementById("dsp-gate-val").textContent = s.gate_threshold_db + " dB";
+
+        document.getElementById("dsp-comp-enable").checked = s.comp_enabled;
+        document.getElementById("dsp-comp-thresh").value = s.comp_threshold_db;
+        document.getElementById("dsp-comp-val").textContent = s.comp_threshold_db + " dB";
+        document.getElementById("dsp-comp-ratio").value = s.comp_ratio;
+        document.getElementById("dsp-comp-ratio-val").textContent = s.comp_ratio.toFixed(1) + ":1";
+
+        document.getElementById("dsp-eq-mid").value = s.eq_mid_gain_db;
+        document.getElementById("dsp-eq-val").textContent = s.eq_mid_gain_db + " dB";
+
+        document.getElementById("dsp-drawer").classList.add("open");
+    }
+
+    function closeDsp() {
+        document.getElementById("dsp-drawer").classList.remove("open");
+    }
+
+    function updateDsp() {
+        if (activeDspStrip === null) return;
+        const gateEn = document.getElementById("dsp-gate-enable").checked;
+        const gateThresh = parseFloat(document.getElementById("dsp-gate-thresh").value);
+        document.getElementById("dsp-gate-val").textContent = gateThresh + " dB";
+
+        const compEn = document.getElementById("dsp-comp-enable").checked;
+        const compThresh = parseFloat(document.getElementById("dsp-comp-thresh").value);
+        document.getElementById("dsp-comp-val").textContent = compThresh + " dB";
+        const compRatio = parseFloat(document.getElementById("dsp-comp-ratio").value);
+        document.getElementById("dsp-comp-ratio-val").textContent = compRatio.toFixed(1) + ":1";
+
+        const eqMid = parseFloat(document.getElementById("dsp-eq-mid").value);
+        document.getElementById("dsp-eq-val").textContent = eqMid + " dB";
+
+        sendCmd({
+            action: "SET_STRIP_DSP",
+            strip_id: activeDspStrip,
+            gate_enabled: gateEn,
+            gate_threshold_db: gateThresh,
+            comp_enabled: compEn,
+            comp_threshold_db: compThresh,
+            comp_ratio: compRatio,
+            eq_mid_gain_db: eqMid
+        });
+    }
+
+    window.onload = initWebSocket;
+</script>
+
+</body>
+</html>
