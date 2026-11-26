@@ -36,7 +36,18 @@ from widgets import (
     VM_MINT, VM_MINT_BG, VM_CORAL, VM_CYAN, VM_AMBER, VM_BTN_IDLE_BG,
     PillButton, RotaryKnob, IntelliPanPad, SurroundPanPad, MiniWidthSlider,
     MiniAppRow, VoicemeeterFader, SegmentedLedMeter, CassetteDeckWidget,
+    sc as w_scale, sf as w_font,
 )
+
+BASE_WIN_W = 1288
+BASE_WIN_H = 668
+
+UI_SCALE_PRESETS = [
+    ("Compact   (1288 × 668 — 100%)", 1.00),
+    ("Standard  (1480 × 768 — 115%)", 1.15),
+    ("Large     (1610 × 835 — 125%)", 1.25),
+    ("XL / 1440p (1804 × 935 — 140%)", 1.40),
+]
 
 
 def short_name(name: Optional[str], max_len: int = 16) -> str:
@@ -83,8 +94,9 @@ class DesktopMixerApp:
         self.media = SystemMediaController()
         self._force_tape_mode = False
 
-        self.win_w = 1288
-        self.win_h = 668
+        self.ui_scale = self._clamp_scale_to_screen(float(getattr(self.state_mgr, "ui_scale", 1.15)))
+        self.win_w = self._s(BASE_WIN_W)
+        self.win_h = self._s(BASE_WIN_H)
         self.root.title(f"{APP_NAME} {APP_VERSION_TAG}")
         self.root.configure(bg=VM_HAIRLINE)
         self.root.resizable(False, False)
@@ -93,7 +105,7 @@ class DesktopMixerApp:
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         px = max(0, (sw - self.win_w) // 2)
-        py = max(0, (sh - self.win_h) // 2 - 14)
+        py = max(0, (sh - self.win_h) // 2 - self._s(12))
         self.root.geometry(f"{self.win_w}x{self.win_h}+{px}+{py}")
 
         ico = find_icon_path(app_dir)
@@ -111,24 +123,12 @@ class DesktopMixerApp:
         self._auto_bind_openmixer_ports()
         self._refresh_reboot_flag()
 
-        self.shell = tk.Frame(self.root, bg=VM_BG_CHASSIS, width=self.win_w - 2, height=self.win_h - 2)
-        self.shell.place(x=1, y=1)
-        self.shell.pack_propagate(False)
-
-        self.hw_out_btns: List[PillButton] = []
-        self.hw_out_labels: List[tk.Label] = []
-        self.strip_refs: List[Dict] = []
-        self.bus_refs: List[Dict] = []
-        self.tape_route_btns: List[PillButton] = []
-        self.ext_ret_knobs: Dict[tuple, RotaryKnob] = {}
-        self.virt_app_containers: Dict[int, tk.Frame] = {}
         self._last_app_snapshots: Dict[int, list] = {5: None, 6: None, 7: None}
         self._app_lock = threading.Lock()
         self._pending_app_updates: Dict[int, tuple] = {}
+        self.shell = None
 
-        self._build_top_bar()
-        self._build_main_console()
-        self._build_status_bar()
+        self._build_ui_shell()
         self._refresh_all_labels()
 
         self.root.after(10, self._register_taskbar_style)
@@ -144,6 +144,67 @@ class DesktopMixerApp:
         if om_now < 6 or "--autostart" in sys.argv:
             for delay_ms in (5000, 12000, 22000, 35000):
                 self.root.after(delay_ms, self._autostart_port_rescan)
+
+    def _s(self, val: float) -> int:
+        return w_scale(val, self.ui_scale)
+
+    def _f(self, pt: float) -> int:
+        return w_font(pt, self.ui_scale)
+
+    def _clamp_scale_to_screen(self, scale: float) -> float:
+        sw = max(800, self.root.winfo_screenwidth())
+        sh = max(600, self.root.winfo_screenheight())
+        max_w_scale = (sw * 0.96) / BASE_WIN_W
+        max_h_scale = (sh * 0.92) / BASE_WIN_H
+        max_fit = max(0.85, min(1.50, max_w_scale, max_h_scale))
+        return round(max(0.85, min(scale, max_fit)), 2)
+
+    def _build_ui_shell(self):
+        if self.shell is not None:
+            try:
+                self.shell.destroy()
+            except Exception:
+                pass
+
+        self.shell = tk.Frame(self.root, bg=VM_BG_CHASSIS, width=self.win_w - 2, height=self.win_h - 2)
+        self.shell.place(x=1, y=1)
+        self.shell.pack_propagate(False)
+
+        self.hw_out_btns: List[PillButton] = []
+        self.hw_out_labels: List[tk.Label] = []
+        self.strip_refs: List[Dict] = []
+        self.bus_refs: List[Dict] = []
+        self.tape_route_btns: List[PillButton] = []
+        self.ext_ret_knobs: Dict[tuple, RotaryKnob] = {}
+        self.virt_app_containers: Dict[int, tk.Frame] = {}
+
+        self._build_top_bar()
+        self._build_main_console()
+        self._build_status_bar()
+
+    def _set_ui_scale(self, new_scale: float):
+        clamped = self._clamp_scale_to_screen(float(new_scale))
+        self.ui_scale = clamped
+        self.state_mgr.ui_scale = clamped
+        self.state_mgr.save_to_disk()
+
+        self.win_w = self._s(BASE_WIN_W)
+        self.win_h = self._s(BASE_WIN_H)
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        px = max(0, (sw - self.win_w) // 2)
+        py = max(0, (sh - self.win_h) // 2 - self._s(12))
+        self.root.geometry(f"{self.win_w}x{self.win_h}+{px}+{py}")
+
+        self._build_ui_shell()
+        self._last_app_snapshots = {5: None, 6: None, 7: None}
+        self._refresh_all_labels()
+
+    def _auto_fit_ui_scale(self):
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        best = min((sw * 0.94) / BASE_WIN_W, (sh * 0.90) / BASE_WIN_H, 1.40)
+        self._set_ui_scale(max(1.0, round(best, 2)))
 
     def _register_taskbar_style(self):
         try:
@@ -256,262 +317,285 @@ class DesktopMixerApp:
     # TOP BAR (Logo + v0.2 + Virtual Ports Pill + VBAN + A1..A5 + Menu/?/_/X)
     # =====================================================================
     def _build_top_bar(self):
-        top = tk.Frame(self.shell, bg=VM_BG_TOPBAR, width=self.win_w - 2, height=54)
+        k = self.ui_scale
+        top_h = self._s(54)
+        top = tk.Frame(self.shell, bg=VM_BG_TOPBAR, width=self.win_w - 2, height=top_h)
         top.place(x=0, y=0)
         top.pack_propagate(False)
         top.bind("<Button-1>", self._start_drag)
         top.bind("<B1-Motion>", self._do_drag)
 
         logo = tk.Frame(top, bg=VM_BG_TOPBAR)
-        logo.place(x=10, y=7)
+        logo.place(x=self._s(10), y=self._s(7))
         for w_item in (
-            tk.Label(logo, text="OPEN", font=("Segoe UI", 10, "bold"), bg="#d9532f", fg="#ffffff", padx=5, pady=1),
-            tk.Label(logo, text="MIXER", font=("Segoe UI", 10, "bold"), bg=VM_BG_TOPBAR, fg="#e4eef7", padx=3),
-            tk.Label(logo, text="x64", font=("Segoe UI", 7), bg=VM_BG_TOPBAR, fg=VM_TEXT_DIM),
-            tk.Label(logo, text=" Potato", font=("Georgia", 14, "bold italic"), bg=VM_BG_TOPBAR, fg="#eadbc0"),
-            tk.Label(logo, text=f"  {APP_VERSION_TAG}", font=("Segoe UI", 8, "bold"), bg=VM_BG_TOPBAR, fg=VM_MINT),
+            tk.Label(logo, text="OPEN", font=("Segoe UI", self._f(10), "bold"), bg="#d9532f", fg="#ffffff", padx=self._s(5), pady=self._s(1)),
+            tk.Label(logo, text="MIXER", font=("Segoe UI", self._f(10), "bold"), bg=VM_BG_TOPBAR, fg="#e4eef7", padx=self._s(3)),
+            tk.Label(logo, text="x64", font=("Segoe UI", self._f(7)), bg=VM_BG_TOPBAR, fg=VM_TEXT_DIM),
+            tk.Label(logo, text=" Potato", font=("Georgia", self._f(14), "bold italic"), bg=VM_BG_TOPBAR, fg="#eadbc0"),
+            tk.Label(logo, text=f"  {APP_VERSION_TAG}", font=("Segoe UI", self._f(8), "bold"), bg=VM_BG_TOPBAR, fg=VM_MINT),
         ):
             w_item.pack(side=tk.LEFT)
             w_item.bind("<Button-1>", self._start_drag)
             w_item.bind("<B1-Motion>", self._do_drag)
 
         sub = tk.Label(top, text="OPEN-SOURCE EDITION  ·  OWN VIRTUAL AUDIO PORTS & LIVE MEDIA CONTROL",
-                       font=("Segoe UI", 7), fg="#7691ab", bg=VM_BG_TOPBAR)
-        sub.place(x=12, y=35)
+                       font=("Segoe UI", self._f(7)), fg="#7691ab", bg=VM_BG_TOPBAR)
+        sub.place(x=self._s(12), y=self._s(35))
         sub.bind("<Button-1>", self._start_drag)
         sub.bind("<B1-Motion>", self._do_drag)
 
-        tk.Frame(top, bg=VM_HAIRLINE, width=1, height=54).place(x=858, y=0)
+        tk.Frame(top, bg=VM_HAIRLINE, width=1, height=top_h).place(x=self._s(858), y=0)
 
         # VBAN Pill
         self.btn_vban = PillButton(
-            top, width=54, height=22, text="VBAN",
+            top, width=self._s(54), height=self._s(22), text="VBAN",
             command=self._toggle_vban, on_right_click=self._open_vban_dialog,
             active=self.state_mgr.fx.vban_enabled, style="mint",
-            font_size=8, radius=4, bg=VM_BG_TOPBAR
+            font_size=self._f(8), radius=self._s(4), bg=VM_BG_TOPBAR, scale=k
         )
-        self.btn_vban.place(x=796, y=15)
+        self.btn_vban.place(x=self._s(796), y=self._s(15))
 
         # Hardware Out A1..A5 Pills
         coords = [(0, 866, 5), (1, 894, 5), (2, 922, 5), (3, 866, 29), (4, 894, 29)]
         for b_idx, bx, by in coords:
             pb = PillButton(
-                top, width=25, height=21, text=f"A{b_idx+1}",
-                style="mint", font_size=7, radius=4, bg=VM_BG_TOPBAR, idle_fg=VM_TEXT_SOFT
+                top, width=self._s(25), height=self._s(21), text=f"A{b_idx+1}",
+                style="mint", font_size=self._f(7), radius=self._s(4), bg=VM_BG_TOPBAR, idle_fg=VM_TEXT_SOFT, scale=k
             )
             pb.command = lambda idx=b_idx, w=pb: self._popup_output_menu(idx, w)
-            pb.place(x=bx, y=by)
+            pb.place(x=self._s(bx), y=self._s(by))
             self.hw_out_btns.append(pb)
 
-        hw_info = tk.Frame(top, bg=VM_BG_TOPBAR, width=204, height=50)
-        hw_info.place(x=954, y=2)
+        hw_info = tk.Frame(top, bg=VM_BG_TOPBAR, width=self._s(200), height=self._s(50))
+        hw_info.place(x=self._s(954), y=self._s(2))
         hw_info.pack_propagate(False)
 
-        tk.Label(hw_info, text="HARDWARE OUT   48kHz | 256", font=("Segoe UI", 7, "bold"),
-                 fg="#9cb4cc", bg=VM_BG_TOPBAR, anchor="w").place(x=2, y=1)
+        tk.Label(hw_info, text="HARDWARE OUT   48kHz | 256", font=("Segoe UI", self._f(7), "bold"),
+                 fg="#9cb4cc", bg=VM_BG_TOPBAR, anchor="w").place(x=self._s(2), y=1)
         for b_idx in range(3):
-            lbl = tk.Label(hw_info, text=f"A{b_idx+1}: ---", font=("Segoe UI", 6),
+            lbl = tk.Label(hw_info, text=f"A{b_idx+1}: ---", font=("Segoe UI", self._f(6)),
                            fg=VM_TEXT_DIM, bg=VM_BG_TOPBAR, anchor="w", cursor="hand2")
-            lbl.place(x=2, y=15 + b_idx * 11)
+            lbl.place(x=self._s(2), y=self._s(15 + b_idx * 11))
             lbl.bind("<Button-1>", lambda e, idx=b_idx, w=lbl: self._popup_output_menu(idx, w))
             self.hw_out_labels.append(lbl)
 
         self.btn_menu = PillButton(
-            top, width=54, height=22, text="Menu", command=self._popup_main_menu,
-            style="light", font_size=8, radius=4, bg=VM_BG_TOPBAR, idle_fg=VM_TEXT_LIGHT
+            top, width=self._s(54), height=self._s(22), text="Menu", command=self._popup_main_menu,
+            style="light", font_size=self._f(8), radius=self._s(4), bg=VM_BG_TOPBAR, idle_fg=VM_TEXT_LIGHT, scale=k
         )
-        self.btn_menu.place(x=1158, y=14)
+        self.btn_menu.place(x=self.win_w - self._s(130), y=self._s(14))
 
         PillButton(
-            top, width=21, height=22, text="?", command=self._show_help,
-            style="light", font_size=8, radius=3, bg=VM_BG_TOPBAR, idle_fg=VM_TEXT_LIGHT
-        ).place(x=1216, y=14)
+            top, width=self._s(21), height=self._s(22), text="?", command=self._show_help,
+            style="light", font_size=self._f(8), radius=self._s(3), bg=VM_BG_TOPBAR, idle_fg=VM_TEXT_LIGHT, scale=k
+        ).place(x=self.win_w - self._s(72), y=self._s(14))
 
         PillButton(
-            top, width=21, height=22, text="—", command=self._minimize_window,
-            style="light", font_size=8, radius=3, bg=VM_BG_TOPBAR, idle_fg=VM_TEXT_LIGHT
-        ).place(x=1239, y=14)
+            top, width=self._s(21), height=self._s(22), text="—", command=self._minimize_window,
+            style="light", font_size=self._f(8), radius=self._s(3), bg=VM_BG_TOPBAR, idle_fg=VM_TEXT_LIGHT, scale=k
+        ).place(x=self.win_w - self._s(49), y=self._s(14))
 
         PillButton(
-            top, width=21, height=22, text="✕", command=self.on_close,
-            style="red", font_size=8, radius=3, bg=VM_BG_TOPBAR, idle_fg=VM_TEXT_LIGHT
-        ).place(x=1262, y=14)
+            top, width=self._s(21), height=self._s(22), text="✕", command=self.on_close,
+            style="red", font_size=self._f(8), radius=self._s(3), bg=VM_BG_TOPBAR, idle_fg=VM_TEXT_LIGHT, scale=k
+        ).place(x=self.win_w - self._s(26), y=self._s(14))
 
-        tk.Frame(self.shell, bg=VM_HAIRLINE, width=self.win_w - 2, height=1).place(x=0, y=54)
+        tk.Frame(self.shell, bg=VM_HAIRLINE, width=self.win_w - 2, height=1).place(x=0, y=top_h)
 
     # =====================================================================
     # MAIN CONSOLE
     # =====================================================================
     def _build_main_console(self):
-        main = tk.Frame(self.shell, bg=VM_BG_CHASSIS, width=self.win_w - 2, height=592)
-        main.place(x=0, y=55)
+        main_y = self._s(55)
+        main_h = self._s(592)
+        main = tk.Frame(self.shell, bg=VM_BG_CHASSIS, width=self.win_w - 2, height=main_h)
+        main.place(x=0, y=main_y)
         main.pack_propagate(False)
 
+        x_off = self._s(2)
+        hw_step = self._s(112)
+        hw_w = hw_step - 1
         for s_idx in range(5):
-            x_pos = 2 + s_idx * 112
-            self._build_hw_strip(main, s_idx, x_pos, y=0, w=111, h=592)
-            tk.Frame(main, bg=VM_HAIRLINE, width=1, height=590).place(x=x_pos + 111, y=1)
+            x_pos = x_off + s_idx * hw_step
+            self._build_hw_strip(main, s_idx, x_pos, y=0, w=hw_w, h=main_h)
+            tk.Frame(main, bg=VM_HAIRLINE, width=1, height=main_h - 2).place(x=x_pos + hw_w, y=1)
 
+        vx_start = x_off + 5 * hw_step
+        v_step = self._s(97)
+        v_w = v_step - 1
         for v_i, s_idx in enumerate((5, 6, 7)):
-            x_pos = 562 + v_i * 97
-            self._build_virtual_strip(main, s_idx, x_pos, y=0, w=96, h=592)
-            tk.Frame(main, bg=VM_HAIRLINE, width=1, height=590).place(x=x_pos + 96, y=1)
+            x_pos = vx_start + v_i * v_step
+            self._build_virtual_strip(main, s_idx, x_pos, y=0, w=v_w, h=main_h)
+            tk.Frame(main, bg=VM_HAIRLINE, width=1, height=main_h - 2).place(x=x_pos + v_w, y=1)
 
-        tk.Frame(main, bg="#16202a", width=2, height=592).place(x=853, y=0)
+        div_x = vx_start + 3 * v_step
+        div_w = max(2, self._s(2))
+        tk.Frame(main, bg="#16202a", width=div_w, height=main_h).place(x=div_x, y=0)
 
-        self._build_upper_right_panel(main, x=856, y=0, w=428, h=168)
-        tk.Frame(main, bg=VM_HAIRLINE, width=426, height=1).place(x=857, y=168)
-        self._build_master_section(main, x=856, y=170, w=428, h=422)
+        rx = div_x + div_w + 1
+        rw = (self.win_w - 2) - rx
+        ur_h = self._s(168)
+        self._build_upper_right_panel(main, x=rx, y=0, w=rw, h=ur_h)
+        tk.Frame(main, bg=VM_HAIRLINE, width=rw, height=1).place(x=rx, y=ur_h)
+        ms_y = ur_h + 2
+        self._build_master_section(main, x=rx, y=ms_y, w=rw, h=main_h - ms_y)
 
     def _build_hw_strip(self, parent, s_idx: int, x: int, y: int, w: int, h: int):
+        k = self.ui_scale
         s = self.state_mgr.strips[s_idx]
         frame = tk.Frame(parent, bg=VM_BG_PANEL, width=w, height=h)
         frame.place(x=x, y=y)
         frame.pack_propagate(False)
 
-        hdr = tk.Frame(frame, bg=VM_BG_PANEL, height=17)
-        hdr.pack(fill=tk.X, padx=2, pady=(2, 0))
+        hdr = tk.Frame(frame, bg=VM_BG_PANEL, height=self._s(17))
+        hdr.pack(fill=tk.X, padx=self._s(2), pady=(self._s(2), 0))
         hdr.pack_propagate(False)
-        lbl_dot = tk.Label(hdr, text="●", font=("Segoe UI", 5), fg="#5c7288", bg=VM_BG_PANEL, padx=0)
+        lbl_dot = tk.Label(hdr, text="●", font=("Segoe UI", self._f(5)), fg="#5c7288", bg=VM_BG_PANEL, padx=0)
         lbl_dot.pack(side=tk.LEFT)
-        lbl_name = tk.Label(hdr, text=s.name, font=("Segoe UI", 7, "bold"),
+        lbl_name = tk.Label(hdr, text=s.name, font=("Segoe UI", self._f(7), "bold"),
                             fg="#b2cae0", bg=VM_BG_PANEL, anchor="w", cursor="hand2", padx=0)
-        lbl_name.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(1, 0))
+        lbl_name.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(self._s(1), 0))
         lbl_name.bind("<Button-3>", lambda e, idx=s_idx: self._rename_strip(idx))
 
-        lbl_dev = tk.Label(frame, text="Select Input Device", font=("Segoe UI", 6),
+        lbl_dev = tk.Label(frame, text="Select Input Device", font=("Segoe UI", self._f(6)),
                            fg="#7d95ad", bg=VM_BG_PANEL, anchor="w", cursor="hand2")
-        lbl_dev.pack(fill=tk.X, padx=5, pady=(0, 3))
+        lbl_dev.pack(fill=tk.X, padx=self._s(5), pady=(0, self._s(3)))
         lbl_dev.bind("<Button-1>", lambda e, idx=s_idx, wd=lbl_dev: self._popup_input_menu(idx, wd))
 
-        ip_bar = tk.Frame(frame, bg=VM_BG_PANEL, height=18)
-        ip_bar.pack(fill=tk.X, padx=4)
+        ip_bar = tk.Frame(frame, bg=VM_BG_PANEL, height=self._s(18))
+        ip_bar.pack(fill=tk.X, padx=self._s(4))
         ip_bar.pack_propagate(False)
-        tk.Label(ip_bar, text="INTELLIPAN", font=("Segoe UI", 6, "bold"),
-                 fg="#88a2bc", bg=VM_BG_PANEL).pack(side=tk.LEFT, padx=(12, 0))
+        tk.Label(ip_bar, text="INTELLIPAN", font=("Segoe UI", self._f(6), "bold"),
+                 fg="#88a2bc", bg=VM_BG_PANEL).pack(side=tk.LEFT, padx=(self._s(12), 0))
         btn_eq = PillButton(
-            ip_bar, width=22, height=15, text="EQ",
+            ip_bar, width=self._s(22), height=self._s(15), text="EQ",
             command=lambda idx=s_idx: self._toggle_strip_eq(idx),
             on_right_click=lambda idx=s_idx: self._open_eq6_dialog(False, idx),
-            active=s.eq_enabled, style="cyan", font_size=6, radius=3, bg=VM_BG_PANEL
+            active=s.eq_enabled, style="cyan", font_size=self._f(6), radius=self._s(3), bg=VM_BG_PANEL, scale=k
         )
         btn_eq.pack(side=tk.RIGHT, pady=1)
 
         ip_pad = IntelliPanPad(
-            frame, width=w - 10, height=78,
+            frame, width=w - self._s(10), height=self._s(78),
             x_val=s.intellipan_x, y_val=s.intellipan_y, mode=s.intellipan_mode,
-            on_change=lambda px, py, md, idx=s_idx: self._on_intellipan(idx, px, py, md)
+            on_change=lambda px, py, md, idx=s_idx: self._on_intellipan(idx, px, py, md),
+            scale=k,
         )
-        ip_pad.pack(padx=4, pady=(1, 3))
+        ip_pad.pack(padx=self._s(4), pady=(1, self._s(3)))
 
         dyn_lbl = tk.Frame(frame, bg=VM_BG_PANEL)
-        dyn_lbl.pack(fill=tk.X, padx=3)
+        dyn_lbl.pack(fill=tk.X, padx=self._s(3))
         for txt in ("Comp.", "Gate", "Denoiser"):
-            tk.Label(dyn_lbl, text=txt, font=("Segoe UI", 6), fg=VM_TEXT_DIM, bg=VM_BG_PANEL).pack(side=tk.LEFT, expand=True)
+            tk.Label(dyn_lbl, text=txt, font=("Segoe UI", self._f(6)), fg=VM_TEXT_DIM, bg=VM_BG_PANEL).pack(side=tk.LEFT, expand=True)
 
         dyn_row = tk.Frame(frame, bg=VM_BG_PANEL)
-        dyn_row.pack(fill=tk.X, padx=3, pady=(0, 3))
-        k_comp = RotaryKnob(dyn_row, 30, 0.0, 10.0, s.comp_knob,
-                            lambda v, idx=s_idx: self._set_strip_attr(idx, "comp_knob", v))
-        k_gate = RotaryKnob(dyn_row, 30, 0.0, 10.0, s.gate_knob,
-                            lambda v, idx=s_idx: self._set_strip_attr(idx, "gate_knob", v))
-        k_den  = RotaryKnob(dyn_row, 30, 0.0, 10.0, s.denoiser_knob,
-                            lambda v, idx=s_idx: self._set_strip_attr(idx, "denoiser_knob", v))
+        dyn_row.pack(fill=tk.X, padx=self._s(3), pady=(0, self._s(3)))
+        knob_30 = self._s(30)
+        k_comp = RotaryKnob(dyn_row, knob_30, 0.0, 10.0, s.comp_knob,
+                            lambda v, idx=s_idx: self._set_strip_attr(idx, "comp_knob", v), scale=k)
+        k_gate = RotaryKnob(dyn_row, knob_30, 0.0, 10.0, s.gate_knob,
+                            lambda v, idx=s_idx: self._set_strip_attr(idx, "gate_knob", v), scale=k)
+        k_den  = RotaryKnob(dyn_row, knob_30, 0.0, 10.0, s.denoiser_knob,
+                            lambda v, idx=s_idx: self._set_strip_attr(idx, "denoiser_knob", v), scale=k)
         k_comp.pack(side=tk.LEFT, expand=True)
         k_gate.pack(side=tk.LEFT, expand=True)
         k_den.pack(side=tk.LEFT, expand=True)
 
         sfx_hdr = tk.Frame(frame, bg=VM_BG_PANEL)
-        sfx_hdr.pack(fill=tk.X, padx=4)
-        tk.Label(sfx_hdr, text="Reverb", font=("Segoe UI", 6), fg="#768fa8", bg=VM_BG_PANEL).pack(side=tk.LEFT)
-        tk.Label(sfx_hdr, text="SPECIAL FX", font=("Segoe UI", 6, "bold"), fg="#97afc7", bg=VM_BG_PANEL).pack(side=tk.LEFT, expand=True)
-        tk.Label(sfx_hdr, text="Delay", font=("Segoe UI", 6), fg="#768fa8", bg=VM_BG_PANEL).pack(side=tk.RIGHT)
+        sfx_hdr.pack(fill=tk.X, padx=self._s(4))
+        tk.Label(sfx_hdr, text="Reverb", font=("Segoe UI", self._f(6)), fg="#768fa8", bg=VM_BG_PANEL).pack(side=tk.LEFT)
+        tk.Label(sfx_hdr, text="SPECIAL FX", font=("Segoe UI", self._f(6), "bold"), fg="#97afc7", bg=VM_BG_PANEL).pack(side=tk.LEFT, expand=True)
+        tk.Label(sfx_hdr, text="Delay", font=("Segoe UI", self._f(6)), fg="#768fa8", bg=VM_BG_PANEL).pack(side=tk.RIGHT)
 
+        knob_28 = self._s(28)
         sfx_row = tk.Frame(frame, bg=VM_BG_PANEL)
-        sfx_row.pack(fill=tk.X, padx=4, pady=(0, 3))
-        k_rev = RotaryKnob(sfx_row, 28, 0.0, 10.0, s.reverb_send,
-                           lambda v, idx=s_idx: self._set_strip_attr(idx, "reverb_send", v))
-        k_rev.pack(side=tk.LEFT, padx=(3, 2))
+        sfx_row.pack(fill=tk.X, padx=self._s(4), pady=(0, self._s(3)))
+        k_rev = RotaryKnob(sfx_row, knob_28, 0.0, 10.0, s.reverb_send,
+                           lambda v, idx=s_idx: self._set_strip_attr(idx, "reverb_send", v), scale=k)
+        k_rev.pack(side=tk.LEFT, padx=(self._s(3), self._s(2)))
         btn_fx_post = PillButton(
-            sfx_row, width=26, height=15, text="Post" if s.fx_post else "Pre",
+            sfx_row, width=self._s(26), height=self._s(15), text="Post" if s.fx_post else "Pre",
             command=lambda idx=s_idx: self._toggle_fx_post(idx, "fx_post"),
-            active=s.fx_post, style="cyan", font_size=6, bold=False, radius=3, bg=VM_BG_PANEL
+            active=s.fx_post, style="cyan", font_size=self._f(6), bold=False, radius=self._s(3), bg=VM_BG_PANEL, scale=k
         )
         btn_fx_post.pack(side=tk.LEFT, expand=True)
-        k_del = RotaryKnob(sfx_row, 28, 0.0, 10.0, s.delay_send,
-                           lambda v, idx=s_idx: self._set_strip_attr(idx, "delay_send", v))
-        k_del.pack(side=tk.RIGHT, padx=(2, 3))
+        k_del = RotaryKnob(sfx_row, knob_28, 0.0, 10.0, s.delay_send,
+                           lambda v, idx=s_idx: self._set_strip_attr(idx, "delay_send", v), scale=k)
+        k_del.pack(side=tk.RIGHT, padx=(self._s(2), self._s(3)))
 
         efx_hdr = tk.Frame(frame, bg=VM_BG_PANEL)
-        efx_hdr.pack(fill=tk.X, padx=4)
-        tk.Label(efx_hdr, text="Send 1", font=("Segoe UI", 6), fg="#768fa8", bg=VM_BG_PANEL).pack(side=tk.LEFT)
-        tk.Label(efx_hdr, text="External FX", font=("Segoe UI", 6, "bold"), fg="#97afc7", bg=VM_BG_PANEL).pack(side=tk.LEFT, expand=True)
-        tk.Label(efx_hdr, text="Send 2", font=("Segoe UI", 6), fg="#768fa8", bg=VM_BG_PANEL).pack(side=tk.RIGHT)
+        efx_hdr.pack(fill=tk.X, padx=self._s(4))
+        tk.Label(efx_hdr, text="Send 1", font=("Segoe UI", self._f(6)), fg="#768fa8", bg=VM_BG_PANEL).pack(side=tk.LEFT)
+        tk.Label(efx_hdr, text="External FX", font=("Segoe UI", self._f(6), "bold"), fg="#97afc7", bg=VM_BG_PANEL).pack(side=tk.LEFT, expand=True)
+        tk.Label(efx_hdr, text="Send 2", font=("Segoe UI", self._f(6)), fg="#768fa8", bg=VM_BG_PANEL).pack(side=tk.RIGHT)
 
         efx_row = tk.Frame(frame, bg=VM_BG_PANEL)
-        efx_row.pack(fill=tk.X, padx=4, pady=(0, 4))
-        k_e1 = RotaryKnob(efx_row, 28, 0.0, 10.0, s.ext_fx1_send,
-                          lambda v, idx=s_idx: self._set_strip_attr(idx, "ext_fx1_send", v))
-        k_e1.pack(side=tk.LEFT, padx=(3, 2))
+        efx_row.pack(fill=tk.X, padx=self._s(4), pady=(0, self._s(4)))
+        k_e1 = RotaryKnob(efx_row, knob_28, 0.0, 10.0, s.ext_fx1_send,
+                          lambda v, idx=s_idx: self._set_strip_attr(idx, "ext_fx1_send", v), scale=k)
+        k_e1.pack(side=tk.LEFT, padx=(self._s(3), self._s(2)))
         btn_efx_post = PillButton(
-            efx_row, width=26, height=15, text="Post" if s.ext_fx_post else "Pre",
+            efx_row, width=self._s(26), height=self._s(15), text="Post" if s.ext_fx_post else "Pre",
             command=lambda idx=s_idx: self._toggle_fx_post(idx, "ext_fx_post"),
-            active=s.ext_fx_post, style="cyan", font_size=6, bold=False, radius=3, bg=VM_BG_PANEL
+            active=s.ext_fx_post, style="cyan", font_size=self._f(6), bold=False, radius=self._s(3), bg=VM_BG_PANEL, scale=k
         )
         btn_efx_post.pack(side=tk.LEFT, expand=True)
-        k_e2 = RotaryKnob(efx_row, 28, 0.0, 10.0, s.ext_fx2_send,
-                          lambda v, idx=s_idx: self._set_strip_attr(idx, "ext_fx2_send", v))
-        k_e2.pack(side=tk.RIGHT, padx=(2, 3))
+        k_e2 = RotaryKnob(efx_row, knob_28, 0.0, 10.0, s.ext_fx2_send,
+                          lambda v, idx=s_idx: self._set_strip_attr(idx, "ext_fx2_send", v), scale=k)
+        k_e2.pack(side=tk.RIGHT, padx=(self._s(2), self._s(3)))
 
         bot = tk.Frame(frame, bg=VM_BG_PANEL)
-        bot.pack(fill=tk.BOTH, expand=True, padx=3, pady=(2, 4))
+        bot.pack(fill=tk.BOTH, expand=True, padx=self._s(3), pady=(self._s(2), self._s(4)))
 
-        meter = SegmentedLedMeter(bot, width=13, height=270, segments=28)
-        meter.pack(side=tk.LEFT, padx=(2, 2), pady=2)
+        meter = SegmentedLedMeter(bot, width=self._s(13), height=self._s(270), segments=28)
+        meter.pack(side=tk.LEFT, padx=(self._s(2), self._s(2)), pady=self._s(2))
 
         fader_lbl = "Fader Gain" if s.name.startswith("HARDWARE INPUT") else s.name
         fader = VoicemeeterFader(
-            bot, width=42, height=274, initial_db=s.gain_db, label=fader_lbl,
+            bot, width=self._s(42), height=self._s(274), initial_db=s.gain_db, label=fader_lbl,
             on_change=lambda db, idx=s_idx: self._set_strip_attr(idx, "gain_db", db),
             on_rename=lambda idx=s_idx: self._rename_strip(idx),
-            bg=VM_BG_PANEL
+            bg=VM_BG_PANEL, scale=k,
         )
         fader.pack(side=tk.LEFT, padx=1)
 
-        rcol = tk.Frame(bot, bg=VM_BG_PANEL, width=42)
-        rcol.pack(side=tk.RIGHT, fill=tk.Y, padx=(1, 1), pady=2)
+        rcol = tk.Frame(bot, bg=VM_BG_PANEL, width=self._s(42))
+        rcol.pack(side=tk.RIGHT, fill=tk.Y, padx=1, pady=self._s(2))
         rcol.pack_propagate(False)
 
         route_btns = []
+        pb_w = self._s(40)
+        pb_h = self._s(20)
         for b_i, code in enumerate(BUS_CODES):
             pb = PillButton(
-                rcol, width=40, height=20, text=f"▸ {code}",
+                rcol, width=pb_w, height=pb_h, text=f"▸ {code}",
                 command=lambda si=s_idx, bi=b_i: self._toggle_route(si, bi),
-                active=s.routing[b_i], style="mint", font_size=7, radius=5, bg=VM_BG_PANEL
+                active=s.routing[b_i], style="mint", font_size=self._f(7), radius=self._s(5), bg=VM_BG_PANEL, scale=k
             )
-            pb.pack(pady=(0 if b_i == 0 else (4 if b_i == 5 else 2), 0))
+            pb.pack(pady=(0 if b_i == 0 else (self._s(4) if b_i == 5 else self._s(2)), 0))
             route_btns.append(pb)
 
+        ctl_h = self._s(21)
         btn_mono = PillButton(
-            rcol, width=40, height=21, text="mono",
+            rcol, width=pb_w, height=ctl_h, text="mono",
             command=lambda idx=s_idx: self._toggle_strip_mono(idx),
-            active=s.mono, style="cyan", font_size=7, radius=5, bg=VM_BG_PANEL
+            active=s.mono, style="cyan", font_size=self._f(7), radius=self._s(5), bg=VM_BG_PANEL, scale=k
         )
-        btn_mono.pack(pady=(6, 2))
+        btn_mono.pack(pady=(self._s(6), self._s(2)))
 
         btn_solo = PillButton(
-            rcol, width=40, height=21, text="solo",
+            rcol, width=pb_w, height=ctl_h, text="solo",
             command=lambda idx=s_idx: self._toggle_strip_solo(idx),
-            active=s.solo, style="amber", font_size=7, radius=5, bg=VM_BG_PANEL
+            active=s.solo, style="amber", font_size=self._f(7), radius=self._s(5), bg=VM_BG_PANEL, scale=k
         )
-        btn_solo.pack(pady=2)
+        btn_solo.pack(pady=self._s(2))
 
         btn_mute = PillButton(
-            rcol, width=40, height=21, text="Mute",
+            rcol, width=pb_w, height=ctl_h, text="Mute",
             command=lambda idx=s_idx: self._toggle_strip_mute(idx),
-            active=s.mute, style="red", font_size=7, radius=5, bg=VM_BG_PANEL
+            active=s.mute, style="red", font_size=self._f(7), radius=self._s(5), bg=VM_BG_PANEL, scale=k
         )
-        btn_mute.pack(pady=2)
+        btn_mute.pack(pady=self._s(2))
 
         self.strip_refs.append({
             "lbl_dot": lbl_dot, "lbl_name": lbl_name, "lbl_dev": lbl_dev,
@@ -524,133 +608,138 @@ class DesktopMixerApp:
         })
 
     def _build_virtual_strip(self, parent, s_idx: int, x: int, y: int, w: int, h: int):
+        k = self.ui_scale
         s = self.state_mgr.strips[s_idx]
         bg_v = VM_BG_PANEL
         frame = tk.Frame(parent, bg=bg_v, width=w, height=h)
         frame.place(x=x, y=y)
         frame.pack_propagate(False)
 
-        hdr = tk.Frame(frame, bg=bg_v, height=17)
-        hdr.pack(fill=tk.X, padx=4, pady=(2, 0))
+        hdr = tk.Frame(frame, bg=bg_v, height=self._s(17))
+        hdr.pack(fill=tk.X, padx=self._s(4), pady=(self._s(2), 0))
         hdr.pack_propagate(False)
-        lbl_dot = tk.Label(hdr, text="●", font=("Segoe UI", 5), fg="#5c7288", bg=bg_v)
+        lbl_dot = tk.Label(hdr, text="●", font=("Segoe UI", self._f(5)), fg="#5c7288", bg=bg_v)
         lbl_dot.pack(side=tk.LEFT)
-        lbl_name = tk.Label(hdr, text=s.name, font=("Segoe UI", 8, "bold"),
+        lbl_name = tk.Label(hdr, text=s.name, font=("Segoe UI", self._f(8), "bold"),
                             fg="#b8d2ea", bg=bg_v, anchor="w", cursor="hand2")
-        lbl_name.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=2)
+        lbl_name.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=self._s(2))
         lbl_name.bind("<Button-3>", lambda e, idx=s_idx: self._rename_strip(idx))
 
         default_port_hint = VIRTUAL_STRIP_PORT_NAMES.get(s_idx, "OpenMixer Input")
-        lbl_dev = tk.Label(frame, text=default_port_hint, font=("Segoe UI", 6),
+        lbl_dev = tk.Label(frame, text=default_port_hint, font=("Segoe UI", self._f(6)),
                            fg="#7d95ad", bg=bg_v, anchor="w", cursor="hand2")
-        lbl_dev.pack(fill=tk.X, padx=2, pady=(0, 2))
+        lbl_dev.pack(fill=tk.X, padx=self._s(2), pady=(0, self._s(2)))
         lbl_dev.bind("<Button-1>", lambda e, idx=s_idx, wd=lbl_dev: self._popup_input_menu(idx, wd))
 
-        tk.Label(frame, text="EQUALIZER", font=("Segoe UI", 6, "bold"),
+        tk.Label(frame, text="EQUALIZER", font=("Segoe UI", self._f(6), "bold"),
                  fg="#8ca6bf", bg=bg_v).pack(pady=(1, 0))
 
-        eq_box = tk.Frame(frame, bg=bg_v, width=w - 4, height=96)
+        eq_box = tk.Frame(frame, bg=bg_v, width=w - self._s(4), height=self._s(96))
         eq_box.pack()
         eq_box.pack_propagate(False)
 
-        k_hi = RotaryKnob(eq_box, 29, -12.0, 12.0, s.eq_high_db,
+        knob_29 = self._s(29)
+        k_hi = RotaryKnob(eq_box, knob_29, -12.0, 12.0, s.eq_high_db,
                           lambda v, idx=s_idx: self._on_virt_eq(idx, "eq_high_db", v),
-                          bipolar=True, bg=bg_v, show_value=False)
-        k_hi.place(x=8, y=1)
-        tk.Label(eq_box, text="Treble", font=("Segoe UI", 6), fg=VM_TEXT_DIM, bg=bg_v).place(x=44, y=0)
-        lbl_hi_val = tk.Label(eq_box, text=f"{s.eq_high_db:.1f}", font=("Segoe UI", 7, "bold"),
+                          bipolar=True, bg=bg_v, show_value=False, scale=k)
+        k_hi.place(x=self._s(8), y=1)
+        tk.Label(eq_box, text="Treble", font=("Segoe UI", self._f(6)), fg=VM_TEXT_DIM, bg=bg_v).place(x=self._s(44), y=0)
+        lbl_hi_val = tk.Label(eq_box, text=f"{s.eq_high_db:.1f}", font=("Segoe UI", self._f(7), "bold"),
                               fg="#a4bad0", bg=bg_v)
-        lbl_hi_val.place(x=44, y=11)
+        lbl_hi_val.place(x=self._s(44), y=self._s(11))
 
-        lbl_mid_val = tk.Label(eq_box, text=f"{s.eq_mid_db:.1f}", font=("Segoe UI", 7, "bold"),
+        lbl_mid_val = tk.Label(eq_box, text=f"{s.eq_mid_db:.1f}", font=("Segoe UI", self._f(7), "bold"),
                                fg="#a4bad0", bg=bg_v)
-        lbl_mid_val.place(x=12, y=39)
-        k_mid = RotaryKnob(eq_box, 29, -12.0, 12.0, s.eq_mid_db,
+        lbl_mid_val.place(x=self._s(12), y=self._s(39))
+        k_mid = RotaryKnob(eq_box, knob_29, -12.0, 12.0, s.eq_mid_db,
                            lambda v, idx=s_idx: self._on_virt_eq(idx, "eq_mid_db", v),
-                           bipolar=True, bg=bg_v, show_value=False)
-        k_mid.place(x=46, y=32)
+                           bipolar=True, bg=bg_v, show_value=False, scale=k)
+        k_mid.place(x=self._s(46), y=self._s(32))
 
-        k_lo = RotaryKnob(eq_box, 29, -12.0, 12.0, s.eq_low_db,
+        k_lo = RotaryKnob(eq_box, knob_29, -12.0, 12.0, s.eq_low_db,
                           lambda v, idx=s_idx: self._on_virt_eq(idx, "eq_low_db", v),
-                          bipolar=True, bg=bg_v, show_value=False)
-        k_lo.place(x=8, y=64)
-        lbl_lo_val = tk.Label(eq_box, text=f"{s.eq_low_db:.1f}", font=("Segoe UI", 7, "bold"),
+                          bipolar=True, bg=bg_v, show_value=False, scale=k)
+        k_lo.place(x=self._s(8), y=self._s(64))
+        lbl_lo_val = tk.Label(eq_box, text=f"{s.eq_low_db:.1f}", font=("Segoe UI", self._f(7), "bold"),
                               fg=VM_CORAL if s.eq_low_db > 0.1 else "#a4bad0", bg=bg_v)
-        lbl_lo_val.place(x=44, y=64)
-        tk.Label(eq_box, text="Bass", font=("Segoe UI", 6), fg=VM_TEXT_DIM, bg=bg_v).place(x=44, y=78)
+        lbl_lo_val.place(x=self._s(44), y=self._s(64))
+        tk.Label(eq_box, text="Bass", font=("Segoe UI", self._f(6)), fg=VM_TEXT_DIM, bg=bg_v).place(x=self._s(44), y=self._s(78))
 
-        pan_row = tk.Frame(frame, bg=bg_v, height=54)
-        pan_row.pack(fill=tk.X, padx=4, pady=(2, 2))
+        pan_row = tk.Frame(frame, bg=bg_v, height=self._s(54))
+        pan_row.pack(fill=tk.X, padx=self._s(4), pady=(self._s(2), self._s(2)))
         pan_row.pack_propagate(False)
 
         pan_pad = SurroundPanPad(
-            pan_row, width=68, height=52, px=s.pan_x, py=s.pan_y,
-            on_change=lambda px, py, idx=s_idx: self._on_virt_pan(idx, px, py)
+            pan_row, width=self._s(68), height=self._s(52), px=s.pan_x, py=s.pan_y,
+            on_change=lambda px, py, idx=s_idx: self._on_virt_pan(idx, px, py), scale=k
         )
-        pan_pad.pack(side=tk.LEFT, padx=(2, 3))
+        pan_pad.pack(side=tk.LEFT, padx=(self._s(2), self._s(3)))
 
         w_slider = MiniWidthSlider(
-            pan_row, width=12, height=52, initial=s.fx_width,
-            on_change=lambda v, idx=s_idx: self._set_strip_attr(idx, "fx_width", v)
+            pan_row, width=self._s(12), height=self._s(52), initial=s.fx_width,
+            on_change=lambda v, idx=s_idx: self._set_strip_attr(idx, "fx_width", v), scale=k
         )
         w_slider.pack(side=tk.RIGHT, padx=(0, 1))
 
-        apps_box = tk.Frame(frame, bg=bg_v, height=106)
-        apps_box.pack(fill=tk.X, padx=3, pady=(2, 2))
+        apps_box = tk.Frame(frame, bg=bg_v, height=self._s(106))
+        apps_box.pack(fill=tk.X, padx=self._s(3), pady=(self._s(2), self._s(2)))
         apps_box.pack_propagate(False)
         self.virt_app_containers[s_idx] = apps_box
-        tk.Label(apps_box, text="No active apps", font=("Segoe UI", 6),
+        tk.Label(apps_box, text="No active apps", font=("Segoe UI", self._f(6)),
                  fg="#586f85", bg=bg_v).pack(expand=True)
 
         bot = tk.Frame(frame, bg=bg_v)
-        bot.pack(fill=tk.BOTH, expand=True, padx=2, pady=(2, 4))
+        bot.pack(fill=tk.BOTH, expand=True, padx=self._s(2), pady=(self._s(2), self._s(4)))
 
-        meter = SegmentedLedMeter(bot, width=10, height=264, segments=26)
-        meter.pack(side=tk.LEFT, padx=(2, 1), pady=2)
+        meter = SegmentedLedMeter(bot, width=self._s(10), height=self._s(264), segments=26)
+        meter.pack(side=tk.LEFT, padx=(self._s(2), 1), pady=self._s(2))
 
         fader = VoicemeeterFader(
-            bot, width=38, height=268, initial_db=s.gain_db, label=s.name,
+            bot, width=self._s(38), height=self._s(268), initial_db=s.gain_db, label=s.name,
             on_change=lambda db, idx=s_idx: self._set_strip_attr(idx, "gain_db", db),
             on_rename=lambda idx=s_idx: self._rename_strip(idx),
-            bg=bg_v
+            bg=bg_v, scale=k,
         )
         fader.pack(side=tk.LEFT, padx=1)
 
-        rcol = tk.Frame(bot, bg=bg_v, width=38)
-        rcol.pack(side=tk.RIGHT, fill=tk.Y, pady=2)
+        rcol = tk.Frame(bot, bg=bg_v, width=self._s(38))
+        rcol.pack(side=tk.RIGHT, fill=tk.Y, pady=self._s(2))
         rcol.pack_propagate(False)
 
+        vpb_w = self._s(36)
+        vpb_h = self._s(19)
         route_btns = []
         for b_i, code in enumerate(BUS_CODES):
             pb = PillButton(
-                rcol, width=36, height=19, text=f"▸{code}",
+                rcol, width=vpb_w, height=vpb_h, text=f"▸{code}",
                 command=lambda si=s_idx, bi=b_i: self._toggle_route(si, bi),
-                active=s.routing[b_i], style="mint", font_size=6, radius=5, bg=bg_v
+                active=s.routing[b_i], style="mint", font_size=self._f(6), radius=self._s(5), bg=bg_v, scale=k
             )
-            pb.pack(pady=(0 if b_i == 0 else (4 if b_i == 5 else 2), 0))
+            pb.pack(pady=(0 if b_i == 0 else (self._s(4) if b_i == 5 else self._s(2)), 0))
             route_btns.append(pb)
 
         mc_text = "K" if s.karaoke else "M.C"
+        vctl_h = self._s(20)
         btn_mono = PillButton(
-            rcol, width=36, height=20, text=mc_text,
+            rcol, width=vpb_w, height=vctl_h, text=mc_text,
             command=lambda idx=s_idx: self._toggle_strip_mono(idx),
-            active=s.mono, style="cyan", font_size=6, radius=5, bg=bg_v
+            active=s.mono, style="cyan", font_size=self._f(6), radius=self._s(5), bg=bg_v, scale=k
         )
-        btn_mono.pack(pady=(5, 2))
+        btn_mono.pack(pady=(self._s(5), self._s(2)))
 
         btn_solo = PillButton(
-            rcol, width=36, height=20, text="solo",
+            rcol, width=vpb_w, height=vctl_h, text="solo",
             command=lambda idx=s_idx: self._toggle_strip_solo(idx),
-            active=s.solo, style="amber", font_size=6, radius=5, bg=bg_v
+            active=s.solo, style="amber", font_size=self._f(6), radius=self._s(5), bg=bg_v, scale=k
         )
-        btn_solo.pack(pady=2)
+        btn_solo.pack(pady=self._s(2))
 
         btn_mute = PillButton(
-            rcol, width=36, height=20, text="Mute",
+            rcol, width=vpb_w, height=vctl_h, text="Mute",
             command=lambda idx=s_idx: self._toggle_strip_mute(idx),
-            active=s.mute, style="red", font_size=6, radius=5, bg=bg_v
+            active=s.mute, style="red", font_size=self._f(6), radius=self._s(5), bg=bg_v, scale=k
         )
-        btn_mute.pack(pady=2)
+        btn_mute.pack(pady=self._s(2))
 
         self.strip_refs.append({
             "lbl_dot": lbl_dot, "lbl_name": lbl_name, "lbl_dev": lbl_dev,
@@ -698,12 +787,13 @@ class DesktopMixerApp:
         self._force_tape_mode = not self._force_tape_mode
 
     def _build_upper_right_panel(self, parent, x: int, y: int, w: int, h: int):
+        k = self.ui_scale
         panel = tk.Frame(parent, bg=VM_BG_PANEL, width=w, height=h)
         panel.place(x=x, y=y)
         panel.pack_propagate(False)
 
         self.cassette = CassetteDeckWidget(
-            panel, width=218, height=156,
+            panel, width=self._s(218), height=self._s(156),
             on_select_file=self._on_tape_select_file,
             on_rewind=self._on_deck_prev,
             on_ff=self._on_deck_next,
@@ -712,64 +802,72 @@ class DesktopMixerApp:
             on_record=self._on_tape_record,
             on_cycle_rec_bus=self._on_cycle_rec_bus,
             on_toggle_mode=self._on_deck_toggle_mode,
+            scale=k,
         )
-        self.cassette.place(x=6, y=6)
+        self.cassette.place(x=self._s(6), y=self._s(6))
 
-        t_col = tk.Frame(panel, bg=VM_BG_PANEL, width=36, height=158)
-        t_col.place(x=228, y=5)
+        t_col = tk.Frame(panel, bg=VM_BG_PANEL, width=self._s(36), height=self._s(158))
+        t_col.place(x=self._s(228), y=self._s(5))
         t_col.pack_propagate(False)
         for b_i, code in enumerate(BUS_CODES):
             pb = PillButton(
-                t_col, width=34, height=17, text=f"▸{code}",
+                t_col, width=self._s(34), height=self._s(17), text=f"▸{code}",
                 command=lambda bi=b_i: self._toggle_tape_route(bi),
                 active=self.state_mgr.fx.recorder_routing[b_i],
-                style="mint", font_size=6, radius=4, bg=VM_BG_PANEL
+                style="mint", font_size=self._f(6), radius=self._s(4), bg=VM_BG_PANEL, scale=k
             )
-            pb.pack(pady=(0 if b_i == 0 else (5 if b_i == 5 else 1), 0))
+            pb.pack(pady=(0 if b_i == 0 else (self._s(5) if b_i == 5 else max(1, self._s(1))), 0))
             self.tape_route_btns.append(pb)
 
-        fx_box = tk.Frame(panel, bg=VM_BG_PANEL, width=156, height=164)
-        fx_box.place(x=268, y=2)
+        fx_x = self._s(268)
+        fx_w = max(self._s(154), w - fx_x - self._s(4))
+        fx_box = tk.Frame(panel, bg=VM_BG_PANEL, width=fx_w, height=h - self._s(4))
+        fx_box.place(x=fx_x, y=self._s(2))
         fx_box.pack_propagate(False)
 
-        tk.Label(fx_box, text="─── SPECIAL FX ───", font=("Segoe UI", 6, "bold"),
+        tk.Label(fx_box, text="─── SPECIAL FX ───", font=("Segoe UI", self._f(6), "bold"),
                  fg="#9cb4cc", bg=VM_BG_PANEL, pady=0).pack(fill=tk.X)
 
-        sfx_row = tk.Frame(fx_box, bg=VM_BG_PANEL, height=38)
-        sfx_row.pack(fill=tk.X, pady=(2, 3))
+        sfx_row = tk.Frame(fx_box, bg=VM_BG_PANEL, height=self._s(38))
+        sfx_row.pack(fill=tk.X, pady=(self._s(2), self._s(3)))
         sfx_row.pack_propagate(False)
 
         fx = self.state_mgr.fx
+        sfx_bw = max(self._s(68), (fx_w - self._s(12)) // 2)
+        sfx_bh = self._s(36)
         self.btn_reverb = PillButton(
-            sfx_row, width=72, height=36,
+            sfx_row, width=sfx_bw, height=sfx_bh,
             text="Reverb\nON" if fx.reverb_on else "Reverb\nOFF",
             command=self._toggle_reverb, on_right_click=self._open_special_fx_dialog,
-            active=fx.reverb_on, style="mint", font_size=7, radius=5, bg=VM_BG_PANEL, idle_fg=VM_TEXT_SOFT
+            active=fx.reverb_on, style="mint", font_size=self._f(7), radius=self._s(5),
+            bg=VM_BG_PANEL, idle_fg=VM_TEXT_SOFT, scale=k
         )
-        self.btn_reverb.pack(side=tk.LEFT, padx=(2, 3))
+        self.btn_reverb.pack(side=tk.LEFT, padx=(self._s(2), self._s(3)))
 
         self.btn_delay = PillButton(
-            sfx_row, width=72, height=36,
+            sfx_row, width=sfx_bw, height=sfx_bh,
             text="Delay\nON" if fx.delay_on else "Delay\nOFF",
             command=self._toggle_delay, on_right_click=self._open_special_fx_dialog,
-            active=fx.delay_on, style="mint", font_size=7, radius=5, bg=VM_BG_PANEL, idle_fg=VM_TEXT_SOFT
+            active=fx.delay_on, style="mint", font_size=self._f(7), radius=self._s(5),
+            bg=VM_BG_PANEL, idle_fg=VM_TEXT_SOFT, scale=k
         )
-        self.btn_delay.pack(side=tk.RIGHT, padx=(3, 2))
+        self.btn_delay.pack(side=tk.RIGHT, padx=(self._s(3), self._s(2)))
 
-        tk.Label(fx_box, text="── External FX Return ──", font=("Segoe UI", 6, "bold"),
+        tk.Label(fx_box, text="── External FX Return ──", font=("Segoe UI", self._f(6), "bold"),
                  fg="#9cb4cc", bg=VM_BG_PANEL, pady=0).pack(fill=tk.X, pady=(1, 1))
 
+        knob_16 = self._s(16)
         for ret_idx, label, attr in [(1, "Return 1", "ext_ret1"), (2, "Return 2", "ext_ret2")]:
-            tk.Label(fx_box, text=label, font=("Segoe UI", 6), fg=VM_TEXT_DIM,
-                     bg=VM_BG_PANEL, anchor="w", pady=0).pack(fill=tk.X, padx=2)
+            tk.Label(fx_box, text=label, font=("Segoe UI", self._f(6)), fg=VM_TEXT_DIM,
+                     bg=VM_BG_PANEL, anchor="w", pady=0).pack(fill=tk.X, padx=self._s(2))
             row = tk.Frame(fx_box, bg=VM_BG_PANEL)
             row.pack(fill=tk.X, padx=1)
             for b_i in range(TOTAL_BUSES):
                 mk = RotaryKnob(
-                    row, size=16, min_val=0.0, max_val=10.0,
+                    row, size=knob_16, min_val=0.0, max_val=10.0,
                     initial=getattr(self.state_mgr.buses[b_i], attr),
                     on_change=lambda v, bi=b_i, a=attr: self._set_bus_attr(bi, a, v),
-                    show_value=False, bg=VM_BG_PANEL
+                    show_value=False, bg=VM_BG_PANEL, scale=k
                 )
                 mk.pack(side=tk.LEFT, expand=True)
                 self.ext_ret_knobs[(ret_idx, b_i)] = mk
@@ -777,113 +875,119 @@ class DesktopMixerApp:
         lrow = tk.Frame(fx_box, bg=VM_BG_PANEL)
         lrow.pack(fill=tk.X, padx=1, pady=(1, 0))
         for code in BUS_CODES:
-            tk.Label(lrow, text=code, font=("Segoe UI", 6, "bold"),
+            tk.Label(lrow, text=code, font=("Segoe UI", self._f(6), "bold"),
                      fg=VM_TEXT_DIM, bg=VM_BG_PANEL, pady=0).pack(side=tk.LEFT, expand=True)
 
     # =====================================================================
     # LOWER RIGHT: MASTER SECTION (A1-A5 PHYSICAL + B1-B3 OWN VIRTUAL PORTS)
     # =====================================================================
     def _build_master_section(self, parent, x: int, y: int, w: int, h: int):
+        k = self.ui_scale
         panel = tk.Frame(parent, bg=VM_BG_PANEL, width=w, height=h)
         panel.place(x=x, y=y)
         panel.pack_propagate(False)
 
         tk.Label(panel, text="─────────────── MASTER SECTION ───────────────",
-                 font=("Segoe UI", 7, "bold"), fg="#9cb4cc", bg=VM_BG_PANEL).pack(fill=tk.X, pady=(3, 2))
+                 font=("Segoe UI", self._f(7), "bold"), fg="#9cb4cc", bg=VM_BG_PANEL).pack(fill=tk.X, pady=(self._s(3), self._s(2)))
 
-        cols = tk.Frame(panel, bg=VM_BG_PANEL, width=w - 4, height=h - 36)
-        cols.pack(fill=tk.BOTH, expand=True, padx=2)
+        cols = tk.Frame(panel, bg=VM_BG_PANEL, width=w - self._s(4), height=h - self._s(36))
+        cols.pack(fill=tk.BOTH, expand=True, padx=self._s(2))
+
+        col_w = max(self._s(50), (w - self._s(18)) // TOTAL_BUSES)
+        col_h = self._s(384)
+        mb_w = max(self._s(44), col_w - self._s(6))
+        knob_22 = self._s(22)
 
         for b_idx in range(TOTAL_BUSES):
             b = self.state_mgr.buses[b_idx]
             if b_idx == 5:
-                tk.Frame(cols, bg=VM_HAIRLINE, width=2).pack(side=tk.LEFT, fill=tk.Y, padx=1)
+                tk.Frame(cols, bg=VM_HAIRLINE, width=max(2, self._s(2))).pack(side=tk.LEFT, fill=tk.Y, padx=1)
 
-            col = tk.Frame(cols, bg=VM_BG_PANEL, width=51, height=384)
+            col = tk.Frame(cols, bg=VM_BG_PANEL, width=col_w, height=col_h)
             col.pack(side=tk.LEFT, fill=tk.Y, padx=(1, 0))
             col.pack_propagate(False)
 
             btn_sel = PillButton(
-                col, width=45, height=18, text="SEL",
+                col, width=mb_w, height=self._s(18), text="SEL",
                 command=lambda idx=b_idx: self._toggle_bus_sel(idx),
-                active=b.selected, style="cyan", font_size=6, radius=4, bg=VM_BG_PANEL
+                active=b.selected, style="cyan", font_size=self._f(6), radius=self._s(4), bg=VM_BG_PANEL, scale=k
             )
-            btn_sel.pack(pady=(2, 2))
+            btn_sel.pack(pady=(self._s(2), self._s(2)))
 
             btn_mode = PillButton(
-                col, width=45, height=28, text=CHANNEL_MODES[b.channel_mode_idx],
+                col, width=mb_w, height=self._s(28), text=CHANNEL_MODES[b.channel_mode_idx],
                 command=lambda idx=b_idx: self._cycle_bus_mode(idx),
                 active=(b.channel_mode_idx != 0), style="cyan",
-                font_size=6, bold=False, radius=4, bg=VM_BG_PANEL, idle_fg="#92abc4"
+                font_size=self._f(6), bold=False, radius=self._s(4), bg=VM_BG_PANEL, idle_fg="#92abc4", scale=k
             )
-            btn_mode.pack(pady=(0, 2))
+            btn_mode.pack(pady=(0, self._s(2)))
 
-            tk.Label(col, text="FX RET.", font=("Segoe UI", 5, "bold"),
+            tk.Label(col, text="FX RET.", font=("Segoe UI", self._f(5), "bold"),
                      fg="#748ca3", bg=VM_BG_PANEL).pack()
 
             r_row = tk.Frame(col, bg=VM_BG_PANEL)
-            r_row.pack(fill=tk.X, padx=2)
-            k_rr = RotaryKnob(r_row, 22, 0.0, 10.0, b.reverb_ret,
+            r_row.pack(fill=tk.X, padx=self._s(2))
+            k_rr = RotaryKnob(r_row, knob_22, 0.0, 10.0, b.reverb_ret,
                               lambda v, idx=b_idx: self._set_bus_attr(idx, "reverb_ret", v),
-                              show_value=True, bg=VM_BG_PANEL)
-            k_rr.pack(side=tk.LEFT, padx=(5, 2))
-            tk.Label(r_row, text="R", font=("Segoe UI", 6), fg=VM_TEXT_DIM, bg=VM_BG_PANEL).pack(side=tk.LEFT)
+                              show_value=True, bg=VM_BG_PANEL, scale=k)
+            k_rr.pack(side=tk.LEFT, padx=(self._s(5), self._s(2)))
+            tk.Label(r_row, text="R", font=("Segoe UI", self._f(6)), fg=VM_TEXT_DIM, bg=VM_BG_PANEL).pack(side=tk.LEFT)
 
             d_row = tk.Frame(col, bg=VM_BG_PANEL)
-            d_row.pack(fill=tk.X, padx=2, pady=(1, 3))
-            k_dr = RotaryKnob(d_row, 22, 0.0, 10.0, b.delay_ret,
+            d_row.pack(fill=tk.X, padx=self._s(2), pady=(1, self._s(3)))
+            k_dr = RotaryKnob(d_row, knob_22, 0.0, 10.0, b.delay_ret,
                               lambda v, idx=b_idx: self._set_bus_attr(idx, "delay_ret", v),
-                              show_value=True, bg=VM_BG_PANEL)
-            k_dr.pack(side=tk.LEFT, padx=(5, 2))
-            tk.Label(d_row, text="D", font=("Segoe UI", 6), fg=VM_TEXT_DIM, bg=VM_BG_PANEL).pack(side=tk.LEFT)
+                              show_value=True, bg=VM_BG_PANEL, scale=k)
+            k_dr.pack(side=tk.LEFT, padx=(self._s(5), self._s(2)))
+            tk.Label(d_row, text="D", font=("Segoe UI", self._f(6)), fg=VM_TEXT_DIM, bg=VM_BG_PANEL).pack(side=tk.LEFT)
 
             btn_mono = PillButton(
-                col, width=45, height=18, text="mono",
+                col, width=mb_w, height=self._s(18), text="mono",
                 command=lambda idx=b_idx: self._toggle_bus_mono(idx),
-                active=b.mono, style="cyan", font_size=6, radius=4, bg=VM_BG_PANEL
+                active=b.mono, style="cyan", font_size=self._f(6), radius=self._s(4), bg=VM_BG_PANEL, scale=k
             )
             btn_mono.pack(pady=1)
 
             btn_eq = PillButton(
-                col, width=45, height=18, text="EQ",
+                col, width=mb_w, height=self._s(18), text="EQ",
                 command=lambda idx=b_idx: self._toggle_bus_eq(idx),
                 on_right_click=lambda idx=b_idx: self._open_eq6_dialog(True, idx),
-                active=b.eq_enabled, style="cyan", font_size=6, radius=4, bg=VM_BG_PANEL
+                active=b.eq_enabled, style="cyan", font_size=self._f(6), radius=self._s(4), bg=VM_BG_PANEL, scale=k
             )
             btn_eq.pack(pady=1)
 
             btn_mute = PillButton(
-                col, width=45, height=18, text="Mute",
+                col, width=mb_w, height=self._s(18), text="Mute",
                 command=lambda idx=b_idx: self._toggle_bus_mute(idx),
-                active=b.mute, style="red", font_size=6, radius=4, bg=VM_BG_PANEL
+                active=b.mute, style="red", font_size=self._f(6), radius=self._s(4), bg=VM_BG_PANEL, scale=k
             )
-            btn_mute.pack(pady=(1, 2))
+            btn_mute.pack(pady=(1, self._s(2)))
 
-            code_bar = tk.Frame(col, bg=VM_BG_PANEL, height=14)
-            code_bar.pack(fill=tk.X, padx=2)
+            code_bar = tk.Frame(col, bg=VM_BG_PANEL, height=self._s(14))
+            code_bar.pack(fill=tk.X, padx=self._s(2))
             code_bar.pack_propagate(False)
-            lbl_dot = tk.Label(code_bar, text="●", font=("Segoe UI", 5), fg="#5c7288", bg=VM_BG_PANEL)
+            lbl_dot = tk.Label(code_bar, text="●", font=("Segoe UI", self._f(5)), fg="#5c7288", bg=VM_BG_PANEL)
             lbl_dot.pack(side=tk.LEFT)
-            lbl_code = tk.Label(code_bar, text=b.code, font=("Segoe UI", 7, "bold"),
+            lbl_code = tk.Label(code_bar, text=b.code, font=("Segoe UI", self._f(7), "bold"),
                                 fg="#b2cae0", bg=VM_BG_PANEL, cursor="hand2")
             lbl_code.pack(side=tk.LEFT, padx=(1, 0))
             lbl_code.bind("<Button-1>", lambda e, idx=b_idx, w=lbl_code: self._popup_output_menu(idx, w))
 
-            lbl_pk = tk.Label(code_bar, text="-∞", font=("Segoe UI", 6),
+            lbl_pk = tk.Label(code_bar, text="-∞", font=("Segoe UI", self._f(6)),
                               fg="#6f879e", bg=VM_BG_PANEL)
             lbl_pk.pack(side=tk.RIGHT, padx=(0, 1))
 
             mf = tk.Frame(col, bg=VM_BG_PANEL)
-            mf.pack(fill=tk.BOTH, expand=True, padx=1, pady=(1, 2))
+            mf.pack(fill=tk.BOTH, expand=True, padx=1, pady=(1, self._s(2)))
 
-            meter = SegmentedLedMeter(mf, width=8, height=184, segments=22)
-            meter.pack(side=tk.LEFT, padx=(1, 0), pady=2)
+            meter = SegmentedLedMeter(mf, width=self._s(8), height=self._s(184), segments=22)
+            meter.pack(side=tk.LEFT, padx=(1, 0), pady=self._s(2))
 
             fader = VoicemeeterFader(
-                mf, width=37, height=188, initial_db=b.gain_db, label=b.label,
+                mf, width=max(self._s(37), col_w - self._s(13)), height=self._s(188), initial_db=b.gain_db, label=b.label,
                 on_change=lambda db, idx=b_idx: self._set_bus_attr(idx, "gain_db", db),
                 on_rename=lambda idx=b_idx: self._rename_bus(idx),
-                bg=VM_BG_PANEL
+                bg=VM_BG_PANEL, scale=k,
             )
             fader.pack(side=tk.LEFT)
 
@@ -895,29 +999,30 @@ class DesktopMixerApp:
                 "meter": meter, "fader": fader,
             })
 
-        foot = tk.Frame(panel, bg=VM_BG_PANEL, height=15)
+        foot = tk.Frame(panel, bg=VM_BG_PANEL, height=self._s(15))
         foot.pack(fill=tk.X, side=tk.BOTTOM)
         foot.pack_propagate(False)
-        tk.Label(foot, text="──────────── PHYSICAL ────────────", font=("Segoe UI", 6, "bold"),
-                 fg="#7c96b0", bg=VM_BG_PANEL).place(x=12, y=0)
-        tk.Label(foot, text="──── VIRTUAL ────", font=("Segoe UI", 6, "bold"),
-                 fg="#7c96b0", bg=VM_BG_PANEL).place(x=276, y=0)
+        tk.Label(foot, text="──────────── PHYSICAL ────────────", font=("Segoe UI", self._f(6), "bold"),
+                 fg="#7c96b0", bg=VM_BG_PANEL).place(x=self._s(12), y=0)
+        tk.Label(foot, text="──── VIRTUAL ────", font=("Segoe UI", self._f(6), "bold"),
+                 fg="#7c96b0", bg=VM_BG_PANEL).place(x=5 * col_w + self._s(14), y=0)
 
     def _build_status_bar(self):
-        tk.Frame(self.shell, bg=VM_HAIRLINE, width=self.win_w - 2, height=1).place(x=0, y=647)
-        bar = tk.Frame(self.shell, bg="#1d2732", width=self.win_w - 2, height=18)
-        bar.place(x=0, y=648)
+        bar_y = self._s(647)
+        tk.Frame(self.shell, bg=VM_HAIRLINE, width=self.win_w - 2, height=1).place(x=0, y=bar_y)
+        bar = tk.Frame(self.shell, bg="#1d2732", width=self.win_w - 2, height=max(self._s(18), (self.win_h - 2) - (bar_y + 1)))
+        bar.place(x=0, y=bar_y + 1)
         bar.pack_propagate(False)
 
         self.lbl_status_l = tk.Label(
             bar, text=f"  ● OpenMixer {APP_VERSION_TAG} Active  |  48000 Hz · 5.3 ms",
-            font=("Segoe UI", 7), fg=VM_MINT, bg="#1d2732"
+            font=("Segoe UI", self._f(7)), fg=VM_MINT, bg="#1d2732"
         )
         self.lbl_status_l.pack(side=tk.LEFT)
 
         self.lbl_status_r = tk.Label(
             bar, text="Spotify / YouTube / Opera Live Media Deck  ·  6 OpenMixer Virtual Ports  ",
-            font=("Segoe UI", 7), fg=VM_TEXT_DIM, bg="#1d2732"
+            font=("Segoe UI", self._f(7)), fg=VM_TEXT_DIM, bg="#1d2732"
         )
         self.lbl_status_r.pack(side=tk.RIGHT)
 
@@ -947,13 +1052,13 @@ class DesktopMixerApp:
         for child in box.winfo_children():
             child.destroy()
         if not apps:
-            tk.Label(box, text="No active apps", font=("Segoe UI", 6),
+            tk.Label(box, text="No active apps", font=("Segoe UI", self._f(6)),
                      fg="#586f85", bg=VM_BG_PANEL).pack(expand=True)
             return
         for app in apps:
             pname = app["proc_name"]
             row = MiniAppRow(
-                box, width=88, height=25,
+                box, width=self._s(88), height=self._s(25),
                 app_name=app["name"], proc_name=pname,
                 volume=app["volume"], muted=app["mute"],
                 on_volume=lambda v, dn=dev_name, pn=pname: threading.Thread(
@@ -962,6 +1067,7 @@ class DesktopMixerApp:
                 on_mute=lambda m, dn=dev_name, pn=pname: threading.Thread(
                     target=self.app_sessions.set_app_mute, args=(dn, pn, m), daemon=True
                 ).start(),
+                scale=self.ui_scale,
             )
             row.pack(pady=0)
 
@@ -1070,9 +1176,21 @@ class DesktopMixerApp:
         menu.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
 
     def _popup_main_menu(self):
+        menu_font = ("Segoe UI", max(8, self._f(8)))
         menu = tk.Menu(self.root, tearoff=0, bg="#1f2b37", fg=VM_TEXT_LIGHT,
-                       activebackground="#2f5678", activeforeground="#ffffff", font=("Segoe UI", 8))
+                       activebackground="#2f5678", activeforeground="#ffffff", font=menu_font)
         menu.add_command(label="Restart Audio Engine & Scan Ports", command=self._restart_engine)
+        menu.add_separator()
+
+        res_menu = tk.Menu(menu, tearoff=0, bg="#1f2b37", fg=VM_TEXT_LIGHT,
+                           activebackground="#2f5678", activeforeground="#ffffff", font=menu_font)
+        for label, sc_val in UI_SCALE_PRESETS:
+            mark = "✓ " if abs(self.ui_scale - sc_val) < 0.03 else "   "
+            res_menu.add_command(label=f"{mark}{label}", command=lambda v=sc_val: self._set_ui_scale(v))
+        res_menu.add_separator()
+        res_menu.add_command(label="   Auto-Fit to Screen", command=self._auto_fit_ui_scale)
+        menu.add_cascade(label=f"Window Size / Resolution  ({int(round(self.ui_scale * 100))}%)", menu=res_menu)
+
         menu.add_separator()
         menu.add_command(label="Special FX Settings (Reverb / Delay)…", command=self._open_special_fx_dialog)
         menu.add_command(label="VBAN Network Stream Settings…", command=self._open_vban_dialog)
@@ -1270,12 +1388,12 @@ class DesktopMixerApp:
 
         dlg = tk.Toplevel(self.root)
         dlg.title(title)
-        dlg.geometry("410x290")
+        dlg.geometry(f"{self._s(410)}x{self._s(290)}")
         dlg.resizable(False, False)
         dlg.configure(bg=VM_BG_PANEL)
         dlg.transient(self.root)
 
-        tk.Label(dlg, text=title, font=("Segoe UI", 9, "bold"), fg=VM_CYAN, bg=VM_BG_PANEL).pack(pady=(8, 4))
+        tk.Label(dlg, text=title, font=("Segoe UI", self._f(9), "bold"), fg=VM_CYAN, bg=VM_BG_PANEL).pack(pady=(self._s(8), self._s(4)))
         en_var = tk.BooleanVar(value=target.eq_enabled)
 
         def on_en():
@@ -1285,21 +1403,22 @@ class DesktopMixerApp:
                 self._toggle_strip_eq(idx)
 
         tk.Checkbutton(dlg, text="Enable 6-Band Parametric EQ", variable=en_var,
+                       font=("Segoe UI", self._f(8)),
                        bg=VM_BG_PANEL, fg=VM_TEXT_LIGHT, selectcolor=VM_BG_DARK,
                        activebackground=VM_BG_PANEL, activeforeground=VM_TEXT_LIGHT,
                        command=on_en).pack()
 
         grid = tk.Frame(dlg, bg=VM_BG_PANEL)
-        grid.pack(fill=tk.BOTH, expand=True, padx=14, pady=8)
+        grid.pack(fill=tk.BOTH, expand=True, padx=self._s(14), pady=self._s(8))
         scales = []
         for bi, flbl in enumerate(["100Hz", "250Hz", "600Hz", "1.5kHz", "4kHz", "10kHz"]):
             col = tk.Frame(grid, bg=VM_BG_PANEL)
             col.pack(side=tk.LEFT, fill=tk.Y, expand=True)
-            lv = tk.Label(col, text=f"{target.eq_bands[bi]:+.1f}", font=("Consolas", 7), fg=VM_MINT, bg=VM_BG_PANEL)
+            lv = tk.Label(col, text=f"{target.eq_bands[bi]:+.1f}", font=("Consolas", self._f(7)), fg=VM_MINT, bg=VM_BG_PANEL)
             lv.pack()
             sc = tk.Scale(
                 col, from_=12.0, to=-12.0, resolution=0.5, orient=tk.VERTICAL, showvalue=0,
-                bg="#334557", troughcolor=VM_BG_DARK, highlightthickness=0, bd=0, length=135, width=14,
+                bg="#334557", troughcolor=VM_BG_DARK, highlightthickness=0, bd=0, length=self._s(135), width=self._s(14),
                 command=lambda v, b_i=bi, l=lv: (
                     target.eq_bands.__setitem__(b_i, float(v)),
                     l.config(text=f"{float(v):+.1f}"),
@@ -1307,8 +1426,8 @@ class DesktopMixerApp:
                 )
             )
             sc.set(target.eq_bands[bi])
-            sc.pack(pady=2)
-            tk.Label(col, text=flbl, font=("Segoe UI", 7), fg=VM_TEXT_DIM, bg=VM_BG_PANEL).pack()
+            sc.pack(pady=self._s(2))
+            tk.Label(col, text=flbl, font=("Segoe UI", self._f(7)), fg=VM_TEXT_DIM, bg=VM_BG_PANEL).pack()
             scales.append((sc, lv))
 
         def flat_all():
@@ -1319,73 +1438,79 @@ class DesktopMixerApp:
             self.state_mgr.save_to_disk()
 
         brow = tk.Frame(dlg, bg=VM_BG_PANEL)
-        brow.pack(pady=(0, 8))
-        PillButton(brow, 82, 24, "Flat (0 dB)", command=flat_all, style="light", bg=VM_BG_PANEL, idle_fg=VM_TEXT_LIGHT).pack(side=tk.LEFT, padx=6)
-        PillButton(brow, 82, 24, "Close", command=dlg.destroy, active=True, style="mint", bg=VM_BG_PANEL).pack(side=tk.LEFT, padx=6)
+        brow.pack(pady=(0, self._s(8)))
+        PillButton(brow, self._s(82), self._s(24), "Flat (0 dB)", command=flat_all, style="light",
+                   font_size=self._f(7), radius=self._s(4), bg=VM_BG_PANEL, idle_fg=VM_TEXT_LIGHT, scale=self.ui_scale).pack(side=tk.LEFT, padx=self._s(6))
+        PillButton(brow, self._s(82), self._s(24), "Close", command=dlg.destroy, active=True, style="mint",
+                   font_size=self._f(7), radius=self._s(4), bg=VM_BG_PANEL, scale=self.ui_scale).pack(side=tk.LEFT, padx=self._s(6))
 
     def _open_special_fx_dialog(self):
         fx = self.state_mgr.fx
         dlg = tk.Toplevel(self.root)
         dlg.title("Special FX — Reverb & Delay Settings")
-        dlg.geometry("330x270")
+        dlg.geometry(f"{self._s(330)}x{self._s(270)}")
         dlg.resizable(False, False)
         dlg.configure(bg=VM_BG_PANEL)
         dlg.transient(self.root)
 
-        tk.Label(dlg, text="REVERB ENGINE", font=("Segoe UI", 8, "bold"), fg=VM_MINT, bg=VM_BG_PANEL).pack(anchor="w", padx=14, pady=(10, 2))
+        tk.Label(dlg, text="REVERB ENGINE", font=("Segoe UI", self._f(8), "bold"), fg=VM_MINT, bg=VM_BG_PANEL).pack(anchor="w", padx=self._s(14), pady=(self._s(10), 2))
         s1 = tk.Scale(dlg, label="Room Size", from_=0.1, to=1.0, resolution=0.02, orient=tk.HORIZONTAL,
+                      font=("Segoe UI", self._f(8)),
                       bg=VM_BG_PANEL, fg=VM_TEXT_LIGHT, troughcolor=VM_BG_DARK, highlightthickness=0,
                       command=lambda v: (setattr(fx, "reverb_room", float(v)), self.state_mgr.save_to_disk()))
         s1.set(fx.reverb_room)
-        s1.pack(fill=tk.X, padx=14)
+        s1.pack(fill=tk.X, padx=self._s(14))
 
         s2 = tk.Scale(dlg, label="Damping", from_=0.0, to=0.9, resolution=0.02, orient=tk.HORIZONTAL,
+                      font=("Segoe UI", self._f(8)),
                       bg=VM_BG_PANEL, fg=VM_TEXT_LIGHT, troughcolor=VM_BG_DARK, highlightthickness=0,
                       command=lambda v: (setattr(fx, "reverb_damp", float(v)), self.state_mgr.save_to_disk()))
         s2.set(fx.reverb_damp)
-        s2.pack(fill=tk.X, padx=14)
+        s2.pack(fill=tk.X, padx=self._s(14))
 
-        tk.Label(dlg, text="STEREO DELAY ENGINE", font=("Segoe UI", 8, "bold"), fg=VM_CYAN, bg=VM_BG_PANEL).pack(anchor="w", padx=14, pady=(8, 2))
+        tk.Label(dlg, text="STEREO DELAY ENGINE", font=("Segoe UI", self._f(8), "bold"), fg=VM_CYAN, bg=VM_BG_PANEL).pack(anchor="w", padx=self._s(14), pady=(self._s(8), 2))
         s3 = tk.Scale(dlg, label="Delay Time (ms)", from_=40, to=900, resolution=10, orient=tk.HORIZONTAL,
+                      font=("Segoe UI", self._f(8)),
                       bg=VM_BG_PANEL, fg=VM_TEXT_LIGHT, troughcolor=VM_BG_DARK, highlightthickness=0,
                       command=lambda v: (setattr(fx, "delay_ms", float(v)), self.state_mgr.save_to_disk()))
         s3.set(fx.delay_ms)
-        s3.pack(fill=tk.X, padx=14)
+        s3.pack(fill=tk.X, padx=self._s(14))
 
         s4 = tk.Scale(dlg, label="Feedback", from_=0.0, to=0.80, resolution=0.02, orient=tk.HORIZONTAL,
+                      font=("Segoe UI", self._f(8)),
                       bg=VM_BG_PANEL, fg=VM_TEXT_LIGHT, troughcolor=VM_BG_DARK, highlightthickness=0,
                       command=lambda v: (setattr(fx, "delay_feedback", float(v)), self.state_mgr.save_to_disk()))
         s4.set(fx.delay_feedback)
-        s4.pack(fill=tk.X, padx=14)
+        s4.pack(fill=tk.X, padx=self._s(14))
 
     def _open_vban_dialog(self):
         fx = self.state_mgr.fx
         dlg = tk.Toplevel(self.root)
         dlg.title("VBAN UDP Audio Streamer")
-        dlg.geometry("320x230")
+        dlg.geometry(f"{self._s(320)}x{self._s(230)}")
         dlg.resizable(False, False)
         dlg.configure(bg=VM_BG_PANEL)
         dlg.transient(self.root)
 
         tk.Label(dlg, text="VBAN Network Audio Output (PCM16 48kHz)",
-                 font=("Segoe UI", 8, "bold"), fg=VM_MINT, bg=VM_BG_PANEL).pack(pady=(10, 6))
+                 font=("Segoe UI", self._f(8), "bold"), fg=VM_MINT, bg=VM_BG_PANEL).pack(pady=(self._s(10), self._s(6)))
         f = tk.Frame(dlg, bg=VM_BG_PANEL)
-        f.pack(fill=tk.X, padx=16)
+        f.pack(fill=tk.X, padx=self._s(16))
 
         entries = {}
         for r, (lbl, val) in enumerate([("Target IP:", fx.vban_ip), ("UDP Port:", str(fx.vban_port)), ("Stream Name:", fx.vban_stream_name)]):
-            tk.Label(f, text=lbl, font=("Segoe UI", 8), fg=VM_TEXT_LIGHT, bg=VM_BG_PANEL).grid(row=r, column=0, sticky="w", pady=4)
-            e = tk.Entry(f, bg=VM_BG_DARK, fg=VM_TEXT_LIGHT, insertbackground="#ffffff", relief=tk.FLAT)
+            tk.Label(f, text=lbl, font=("Segoe UI", self._f(8)), fg=VM_TEXT_LIGHT, bg=VM_BG_PANEL).grid(row=r, column=0, sticky="w", pady=self._s(4))
+            e = tk.Entry(f, font=("Segoe UI", self._f(8)), bg=VM_BG_DARK, fg=VM_TEXT_LIGHT, insertbackground="#ffffff", relief=tk.FLAT)
             e.insert(0, val)
-            e.grid(row=r, column=1, sticky="ew", padx=(8, 0), pady=4)
+            e.grid(row=r, column=1, sticky="ew", padx=(self._s(8), 0), pady=self._s(4))
             entries[lbl] = e
         f.columnconfigure(1, weight=1)
 
         bus_var = tk.StringVar(value=BUS_CODES[fx.vban_source_bus])
-        tk.Label(f, text="Source Bus:", font=("Segoe UI", 8), fg=VM_TEXT_LIGHT, bg=VM_BG_PANEL).grid(row=3, column=0, sticky="w", pady=4)
+        tk.Label(f, text="Source Bus:", font=("Segoe UI", self._f(8)), fg=VM_TEXT_LIGHT, bg=VM_BG_PANEL).grid(row=3, column=0, sticky="w", pady=self._s(4))
         om = tk.OptionMenu(f, bus_var, *BUS_CODES)
-        om.config(bg=VM_BTN_IDLE_BG, fg=VM_TEXT_LIGHT, highlightthickness=0, relief=tk.FLAT)
-        om.grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=4)
+        om.config(font=("Segoe UI", self._f(8)), bg=VM_BTN_IDLE_BG, fg=VM_TEXT_LIGHT, highlightthickness=0, relief=tk.FLAT)
+        om.grid(row=3, column=1, sticky="ew", padx=(self._s(8), 0), pady=self._s(4))
 
         def save_vban():
             fx.vban_ip = entries["Target IP:"].get().strip() or "127.0.0.1"
@@ -1398,7 +1523,8 @@ class DesktopMixerApp:
             self.state_mgr.save_to_disk()
             dlg.destroy()
 
-        PillButton(dlg, 136, 26, "Save VBAN Settings", command=save_vban, active=True, style="mint", bg=VM_BG_PANEL).pack(pady=12)
+        PillButton(dlg, self._s(136), self._s(26), "Save VBAN Settings", command=save_vban, active=True,
+                   style="mint", font_size=self._f(8), radius=self._s(4), bg=VM_BG_PANEL, scale=self.ui_scale).pack(pady=self._s(12))
 
     def _show_help(self):
         messagebox.showinfo(

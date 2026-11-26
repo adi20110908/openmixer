@@ -1,5 +1,14 @@
 # OpenMixer Potato — Changelog
 
+## v0.7 (2026-11-26)
+- **Larger Default Console UI & Live Resolution Presets Menu (`Window Size / Resolution`):**
+  - Proportionally scaled all chassis panels, faders, rotary knobs, IntelliPan pads, Surround Panners, per-app volume sliders, and the Cassette Deck (`DEFAULT_UI_SCALE = 1.15` → **1480 × 768** default) for crisp readability.
+  - Added a live **`Window Size / Resolution`** submenu inside **`Menu`** with presets: `Compact (1288×668 — 100%)`, `Standard (1480×768 — 115%)`, `Large (1610×835 — 125%)`, `XL / 1440p (1804×935 — 140%)`, and `Auto-Fit to Screen` — switching window size instantly without interrupting audio streams, saved cleanly to `openmixer_config.json`.
+- **Smart Version-Diff Setup Updater (`OpenMixer_Setup_v0.7.exe`):**
+  - Added per-component diff analysis (`analyze_update_diff` + `install_manifest.json` SHA-256 & component version comparison) comparing UI/app, WHQL `usbip-win2`, and `OpenMixerAudioService.exe` versions.
+  - When updating `v0.6 → v0.7` (where drivers and virtual ports did not change and are healthy), Setup displays the exact diff table and automatically skips re-installing/restarting drivers & ports for an instant UI-only upgrade while 100% preserving `openmixer_config.json` (+ `.pre_v0.7.bak`) and `Recordings/`.
+- **Archived Snapshot:** Preserved complete `v0.6` snapshot in `./backups/v0.6`.
+
 ## v0.6 (2026-11-26)
 - **Built-In Native x64 Unidirectional Audio Service (`OpenMixerAudio` / `OpenMixerAudioService.exe`):** Replaced third-party `VirtualCables.exe` with OpenMixer's own native C# x64 USB Audio 2.0 service (`VID_FFFF&PID_D001..D006`) over Microsoft WHQL-signed `usbip-win2` + Windows in-box `usbaudio2.sys`.
 - **Clean Single-Direction Endpoints in Windows Sound Settings ("Gépház"):**

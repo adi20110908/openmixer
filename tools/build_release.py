@@ -55,12 +55,17 @@ def main() -> int:
         raise FileNotFoundError(f"Missing WHQL USBip installer: {USBIP_EXE}")
 
     os.makedirs(os.path.dirname(SVC_EXE), exist_ok=True)
-    run([
-        CSC_EXE, "/nologo", "/optimize+", "/platform:x64", "/target:exe",
-        f"/out:{SVC_EXE}",
-        "/r:System.ServiceProcess.dll", "/r:System.dll",
-        SVC_CS,
-    ])
+    force_drv = ("--force-driver" in sys.argv)
+    need_compile = force_drv or (not os.path.isfile(SVC_EXE)) or (os.path.getmtime(SVC_CS) > os.path.getmtime(SVC_EXE))
+    if need_compile:
+        run([
+            CSC_EXE, "/nologo", "/optimize+", "/platform:x64", "/target:exe",
+            f"/out:{SVC_EXE}",
+            "/r:System.ServiceProcess.dll", "/r:System.dll",
+            SVC_CS,
+        ])
+    else:
+        print(f"Skipping OpenMixerAudioService.exe recompile (unchanged since {AUDIO_SERVICE_VERSION if 'AUDIO_SERVICE_VERSION' in globals() else 'v0.6'} — preserves SHA-256).")
     run([SVC_EXE, "--self-test"])
 
     clean_temp_build()

@@ -1,4 +1,5 @@
 # Build & Packaging Artifacts (Published via GitHub Releases)
+backups/
 build/
 dist/
 *.spec

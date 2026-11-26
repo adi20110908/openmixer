@@ -13,6 +13,7 @@ from version import APP_VERSION
 
 TOTAL_STRIPS = 8  # 0..4 Hardware Inputs, 5..7 Virtual Inputs (VAIO, AUX, VAIO 3)
 TOTAL_BUSES  = 8  # 0..4 Physical Buses (A1..A5), 5..7 Virtual Buses (B1..B3)
+DEFAULT_UI_SCALE = 1.15  # Default 1480x768 spacious layout (presets: 1.00, 1.15, 1.25, 1.40)
 
 DEFAULT_STRIP_NAMES = [
     "MIC",
@@ -126,6 +127,7 @@ class StateManager:
     def __init__(self, config_file: str = "openmixer_config.json"):
         self.config_file = config_file
         self.lock = threading.Lock()
+        self.ui_scale: float = DEFAULT_UI_SCALE
         self.strips: List[StripState] = []
         self.buses: List[BusState] = []
         self.fx = GlobalFxState()
@@ -161,6 +163,7 @@ class StateManager:
             return {
                 "version": 2,
                 "app_version": APP_VERSION,
+                "ui_scale": round(float(self.ui_scale), 2),
                 "strips": [asdict(s) for s in self.strips],
                 "buses": [asdict(b) for b in self.buses],
                 "fx": asdict(self.fx),
@@ -181,6 +184,12 @@ class StateManager:
             with open(self.config_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
             with self.lock:
+                if "ui_scale" in data:
+                    try:
+                        sc_v = float(data["ui_scale"])
+                        self.ui_scale = max(1.0, min(1.5, sc_v))
+                    except Exception:
+                        self.ui_scale = DEFAULT_UI_SCALE
                 for sd in data.get("strips", []):
                     idx = sd.get("id")
                     if idx is not None and 0 <= idx < TOTAL_STRIPS:

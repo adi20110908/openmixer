@@ -1,9 +1,17 @@
-# OpenMixer Potato x64 (v0.6)
+# OpenMixer Potato x64 (v0.7)
 ### Free, Open-Source Virtual Audio Mixer Console
 
 OpenMixer Potato is a standalone, single-file native Windows desktop virtual audio mixer (`OpenMixer.exe`) — completely free, open-source, independent from Voicemeeter, with zero paywalls, zero nag screens, and zero session timeouts.
 
 ---
+
+## What's New in v0.7
+
+1. **Larger Default UI & Resolution Presets Menu:**
+   - Default console size increased to **`1480 × 768` (`115%`)** with larger knobs, faders, meters, Cassette Deck, and fonts.
+   - Switch live anytime from **`Menu → Window Size / Resolution`**: `100% (1288×668)`, `115% (1480×768)`, `125% (1610×835)`, `140% (1804×935)`, or `Auto-Fit to Screen` — persisted in `openmixer_config.json`.
+2. **Smart Version-Diff Updater (`OpenMixer_Setup_v0.7.exe`):**
+   - Setup inspects installed vs. bundled component versions/hashes (`install_manifest.json` + SHA-256) and skips unchanged WHQL drivers and `OpenMixerAudio` ports automatically on app-only updates.
 
 ## What's New in v0.6
 

@@ -1,13 +1,25 @@
 """
-OpenMixer Potato - Clean Pro-Audio Voicemeeter Potato Custom Console Widgets
+OpenMixer Potato - Clean Pro-Audio Voicemeeter Potato Custom Console Widgets (v0.7 Scalable)
 True rounded-pill buttons with glowing borders, matte slate-blue studio palette,
-sleek anti-aliased-feel rotary knobs, glassy glowing faders, flicker-free segmented
-LED meters, crisp live Windows app slider rows, and animated cassette deck.
+sleek rotary knobs, glassy glowing faders, flicker-free segmented LED meters,
+live Windows app slider rows, and animated cassette deck — all proportionally
+scalable via `scale` for 100% / 115% / 125% / 140% resolution presets.
 """
 
 import math
 import tkinter as tk
 from typing import Callable, Optional
+
+
+def sc(val: float, scale: float = 1.0) -> int:
+    """Scales a pixel dimension cleanly."""
+    return max(1, int(round(val * scale)))
+
+
+def sf(pt: float, scale: float = 1.0) -> int:
+    """Scales a font point size cleanly (minimum 6pt for crisp readability)."""
+    return max(6, int(round(pt * scale)))
+
 
 # Authentic VB Voicemeeter Potato Clean Matte Slate Palette
 VM_BG_CHASSIS   = "#2c3b49"
@@ -74,8 +86,7 @@ def draw_rounded_rect(cv: tk.Canvas, x1: float, y1: float, x2: float, y2: float,
 class PillButton(tk.Canvas):
     """
     Signature Voicemeeter Potato Rounded Pill Toggle / Action Button.
-    Replaces harsh boxy OS tk.Buttons with sleek matte rounded pills and
-    illuminated colored borders when active.
+    Expects already-scaled `width`, `height`, `font_size`, `radius`.
     """
     STYLES = {
         "mint":  (VM_MINT_BG,  VM_MINT,  VM_MINT_TEXT),
@@ -90,7 +101,8 @@ class PillButton(tk.Canvas):
                  on_right_click: Optional[Callable[[], None]] = None,
                  active: bool = False, style: str = "mint",
                  font_size: int = 7, bold: bool = True, radius: int = 4,
-                 bg: str = VM_BG_PANEL, idle_fg: str = VM_TEXT_DIM):
+                 bg: str = VM_BG_PANEL, idle_fg: str = VM_TEXT_DIM,
+                 scale: float = 1.0):
         super().__init__(parent, width=width, height=height, bg=bg,
                          highlightthickness=0, cursor="hand2")
         self.w = width
@@ -104,6 +116,7 @@ class PillButton(tk.Canvas):
         self.bold = bold
         self.radius = radius
         self.idle_fg = idle_fg
+        self.scale = scale
         self._hover = False
 
         self.bind("<Enter>", self._on_enter)
@@ -141,14 +154,15 @@ class PillButton(tk.Canvas):
         self.delete("all")
         if self.active:
             fill, outline, fg = self.STYLES.get(self.style, self.STYLES["mint"])
-            bw = 1.4
+            bw = max(1.2, 1.4 * self.scale)
         else:
             fill = VM_BTN_HOVER_BG if self._hover else VM_BTN_IDLE_BG
             outline = "#5d7791" if self._hover else VM_BTN_IDLE_BD
             fg = VM_TEXT_LIGHT if self._hover else self.idle_fg
-            bw = 1.0
+            bw = max(1.0, 1.0 * self.scale)
 
-        draw_rounded_rect(self, 1, 1, self.w - 1.5, self.h - 1.5, self.radius,
+        pad = max(1.0, self.scale)
+        draw_rounded_rect(self, pad, pad, self.w - 1.5 * pad, self.h - 1.5 * pad, self.radius,
                           fill=fill, outline=outline, width=bw)
         weight = "bold" if self.bold else "normal"
         self.create_text(self.w / 2.0, self.h / 2.0, text=self.text, fill=fg,
@@ -160,10 +174,11 @@ class RotaryKnob(tk.Canvas):
     def __init__(self, parent, size: int, min_val: float, max_val: float, initial: float,
                  on_change: Callable[[float], None], default_val: float = 0.0,
                  show_value: bool = True, bipolar: bool = False,
-                 bg: str = VM_BG_PANEL, precision: int = 1):
+                 bg: str = VM_BG_PANEL, precision: int = 1, scale: float = 1.0):
         super().__init__(parent, width=size, height=size, bg=bg,
                          highlightthickness=0, cursor="sb_v_double_arrow")
         self.size = size
+        self.scale = scale
         self.min_val = float(min_val)
         self.max_val = float(max_val)
         self.default_val = float(default_val)
@@ -195,7 +210,7 @@ class RotaryKnob(tk.Canvas):
     def _on_drag(self, event):
         dy = self._drag_y - event.y
         span = self.max_val - self.min_val
-        raw = self._drag_start_val + (dy / 88.0) * span
+        raw = self._drag_start_val + (dy / (88.0 * self.scale)) * span
         if self.bipolar and abs(raw) < span * 0.025:
             raw = 0.0
         new_val = max(self.min_val, min(self.max_val, round(raw, self.precision)))
@@ -214,19 +229,21 @@ class RotaryKnob(tk.Canvas):
     def _redraw(self):
         self.delete("all")
         s = self.size
+        k = self.scale
         cx = cy = s / 2.0
-        r = (s / 2.0) - 2.0
+        base_s = s / max(0.5, k)
+        m = 2.0 * k
+        r = (s / 2.0) - m
 
         span = self.max_val - self.min_val
         norm = (self.value - self.min_val) / span if span > 0 else 0.0
         is_active = abs(self.value - self.default_val) >= 0.05
 
-        # Clean matte circular well + soft metallic outline
         ring_col = VM_MINT if is_active else "#4c6278"
-        self.create_oval(2, 2, s - 2, s - 2, fill="#22303d", outline=ring_col, width=1.2 if is_active else 1.0)
+        self.create_oval(m, m, s - m, s - m, fill="#22303d", outline=ring_col,
+                         width=(1.2 if is_active else 1.0) * max(1.0, k * 0.9))
 
-        # Glowing active sweep arc
-        pad = 2.5
+        pad = 2.5 * k
         if is_active:
             arc_w = max(2.0, s / 12.0)
             if self.bipolar:
@@ -239,18 +256,17 @@ class RotaryKnob(tk.Canvas):
                 self.create_arc(pad, pad, s - pad, s - pad, start=225, extent=-norm * 270.0,
                                 style=tk.ARC, outline=VM_MINT, width=arc_w)
 
-        # Tiny position dot / notch on dial perimeter
         ang_rad = math.radians(225.0 - norm * 270.0)
         dot_r = r * 0.72 if not self.show_value else r * 0.78
         dx = cx + math.cos(ang_rad) * dot_r
         dy = cy - math.sin(ang_rad) * dot_r
-        pr = 1.6 if s >= 24 else 1.1
+        pr = (1.6 if base_s >= 24 else 1.1) * k
         self.create_oval(dx - pr, dy - pr, dx + pr, dy + pr,
                          fill=VM_MINT_TEXT if is_active else "#859cb3", outline="")
 
-        if self.show_value and s >= 22:
+        if self.show_value and base_s >= 22:
             txt = "0" if abs(self.value) < 0.05 else f"{self.value:.1f}"
-            fsz = 7 if s >= 28 else 6
+            fsz = sf(7 if base_s >= 28 else 6, k)
             self.create_text(cx, cy, text=txt,
                              fill="#eef5fc" if is_active else "#8aa1b8",
                              font=("Segoe UI", fsz, "bold" if is_active else "normal"))
@@ -263,11 +279,12 @@ class IntelliPanPad(tk.Canvas):
              ("mod", "MOD", "Modulation", "Slow", "Fast", "chorus\ndepth")]
 
     def __init__(self, parent, width: int, height: int, x_val: float, y_val: float,
-                 mode: str, on_change: Callable[[float, float, str], None]):
+                 mode: str, on_change: Callable[[float, float, str], None], scale: float = 1.0):
         super().__init__(parent, width=width, height=height, bg=VM_BG_PANEL,
                          highlightthickness=0, cursor="crosshair")
         self.w = width
         self.h = height
+        self.scale = scale
         self.px = max(-1.0, min(1.0, float(x_val)))
         self.py = max(-1.0, min(1.0, float(y_val)))
         self.mode = mode if mode in ("color", "position", "mod") else "color"
@@ -287,9 +304,9 @@ class IntelliPanPad(tk.Canvas):
         self._redraw()
 
     def _on_mouse(self, event):
-        pad = 7
-        nx = ((max(pad, min(self.w - pad, event.x)) - pad) / (self.w - 2 * pad)) * 2.0 - 1.0
-        ny = 1.0 - ((max(pad, min(self.h - pad, event.y)) - pad) / (self.h - 2 * pad)) * 2.0
+        pad = 7 * self.scale
+        nx = ((max(pad, min(self.w - pad, event.x)) - pad) / max(1.0, self.w - 2 * pad)) * 2.0 - 1.0
+        ny = 1.0 - ((max(pad, min(self.h - pad, event.y)) - pad) / max(1.0, self.h - 2 * pad)) * 2.0
         self.px = round(nx, 2)
         self.py = round(ny, 2)
         self._redraw()
@@ -308,33 +325,32 @@ class IntelliPanPad(tk.Canvas):
 
     def _redraw(self):
         self.delete("all")
-        w, h = self.w, self.h
+        w, h, k = self.w, self.h, self.scale
         cx, cy = w / 2.0, h / 2.0
         info = next(m for m in self.MODES if m[0] == self.mode)
         _, left_hdr, right_hdr, lbl_lo, lbl_hi, lbl_mid = info
 
-        # Rounded dark recessed well
-        draw_rounded_rect(self, 1, 1, w - 1, h - 1, 4, fill=VM_BG_WELL, outline="#394c5f", width=1)
+        draw_rounded_rect(self, 1, 1, w - 1, h - 1, 4 * k, fill=VM_BG_WELL, outline="#394c5f", width=1)
+        self.create_line(5 * k, cy, w - 5 * k, cy, fill="#223140", width=1)
+        self.create_line(cx, 13 * k, cx, h - 5 * k, fill="#223140", width=1)
 
-        # Subtle center crosshair
-        self.create_line(5, cy, w - 5, cy, fill="#223140", width=1)
-        self.create_line(cx, 13, cx, h - 5, fill="#223140", width=1)
+        fs = sf(6, k)
+        self.create_text(6 * k, 8 * k, text=left_hdr, anchor="w", fill="#5b7791", font=("Segoe UI", fs, "bold"))
+        self.create_text(w - 5 * k, 8 * k, text=right_hdr, anchor="e", fill="#8aa3bc", font=("Segoe UI", fs))
+        self.create_text(cx, cy - 11 * k, text=lbl_mid, fill="#4e6880", font=("Segoe UI", fs), justify=tk.CENTER)
+        self.create_text(6 * k, h - 7 * k, text=lbl_lo, anchor="w", fill="#5b7791", font=("Segoe UI", fs))
+        self.create_text(w - 6 * k, h - 7 * k, text=lbl_hi, anchor="e", fill="#5b7791", font=("Segoe UI", fs))
 
-        # Clean labels matching VB Potato
-        self.create_text(6, 8, text=left_hdr, anchor="w", fill="#5b7791", font=("Segoe UI", 6, "bold"))
-        self.create_text(w - 5, 8, text=right_hdr, anchor="e", fill="#8aa3bc", font=("Segoe UI", 6))
-        self.create_text(cx, cy - 11, text=lbl_mid, fill="#4e6880", font=("Segoe UI", 6), justify=tk.CENTER)
-        self.create_text(6, h - 7, text=lbl_lo, anchor="w", fill="#5b7791", font=("Segoe UI", 6))
-        self.create_text(w - 6, h - 7, text=lbl_hi, anchor="e", fill="#5b7791", font=("Segoe UI", 6))
-
-        pad = 8
+        pad = 8 * k
         dx = pad + ((self.px + 1.0) * 0.5) * (w - 2 * pad)
         dy = pad + ((1.0 - self.py) * 0.5) * (h - 2 * pad)
         active = abs(self.px) > 0.04 or abs(self.py) > 0.04
 
         if active:
-            self.create_oval(dx - 9, dy - 9, dx + 9, dy + 9, fill="", outline=VM_CYAN, width=1)
-        draw_rounded_rect(self, dx - 4.5, dy - 4.5, dx + 4.5, dy + 4.5, 2,
+            hr = 9 * k
+            self.create_oval(dx - hr, dy - hr, dx + hr, dy + hr, fill="", outline=VM_CYAN, width=max(1.0, k))
+        br = 4.5 * k
+        draw_rounded_rect(self, dx - br, dy - br, dx + br, dy + br, 2 * k,
                           fill=VM_MINT if active else "#8eb3cf",
                           outline="#e4f3fc", width=1)
 
@@ -342,11 +358,12 @@ class IntelliPanPad(tk.Canvas):
 class SurroundPanPad(tk.Canvas):
     """Clean VB Potato Virtual Strip Front/Rear/L/R Panner with glowing red dot."""
     def __init__(self, parent, width: int, height: int, px: float, py: float,
-                 on_change: Callable[[float, float], None]):
+                 on_change: Callable[[float, float], None], scale: float = 1.0):
         super().__init__(parent, width=width, height=height, bg=VM_BG_PANEL,
                          highlightthickness=0, cursor="crosshair")
         self.w = width
         self.h = height
+        self.scale = scale
         self.px = max(-1.0, min(1.0, float(px)))
         self.py = max(-1.0, min(1.0, float(py)))
         self.on_change = on_change
@@ -361,9 +378,9 @@ class SurroundPanPad(tk.Canvas):
         self._redraw()
 
     def _on_mouse(self, event):
-        pad = 7
-        nx = ((max(pad, min(self.w - pad, event.x)) - pad) / (self.w - 2 * pad)) * 2.0 - 1.0
-        ny = 1.0 - ((max(pad, min(self.h - pad, event.y)) - pad) / (self.h - 2 * pad)) * 2.0
+        pad = 7 * self.scale
+        nx = ((max(pad, min(self.w - pad, event.x)) - pad) / max(1.0, self.w - 2 * pad)) * 2.0 - 1.0
+        ny = 1.0 - ((max(pad, min(self.h - pad, event.y)) - pad) / max(1.0, self.h - 2 * pad)) * 2.0
         self.px = round(nx, 2)
         self.py = round(ny, 2)
         self._redraw()
@@ -376,35 +393,40 @@ class SurroundPanPad(tk.Canvas):
 
     def _redraw(self):
         self.delete("all")
-        w, h = self.w, self.h
+        w, h, k = self.w, self.h, self.scale
         cx, cy = w / 2.0, h / 2.0
-        draw_rounded_rect(self, 1, 1, w - 1, h - 1, 4, fill=VM_BG_WELL, outline="#394c5f", width=1)
-        self.create_line(5, cy, w - 5, cy, fill="#223140", width=1)
-        self.create_line(cx, 5, cx, h - 5, fill="#223140", width=1)
+        draw_rounded_rect(self, 1, 1, w - 1, h - 1, 4 * k, fill=VM_BG_WELL, outline="#394c5f", width=1)
+        self.create_line(5 * k, cy, w - 5 * k, cy, fill="#223140", width=1)
+        self.create_line(cx, 5 * k, cx, h - 5 * k, fill="#223140", width=1)
 
-        # Tiny speaker corner squares like VB Potato!
-        for sx, sy in [(4, 4), (w - 8, 4), (4, h - 8), (w - 8, h - 8)]:
-            self.create_rectangle(sx, sy, sx + 4, sy + 4, fill="#4e657a", outline="")
+        sq = 4 * k
+        for sx, sy in [(4 * k, 4 * k), (w - 8 * k, 4 * k), (4 * k, h - 8 * k), (w - 8 * k, h - 8 * k)]:
+            self.create_rectangle(sx, sy, sx + sq, sy + sq, fill="#4e657a", outline="")
 
-        self.create_text(cx, 8, text="Front", fill="#8aa3bc", font=("Segoe UI", 6))
-        self.create_text(cx, h - 7, text="Rear", fill="#6b849c", font=("Segoe UI", 6))
-        self.create_text(8, cy, text="L", fill="#8aa3bc", font=("Segoe UI", 6))
-        self.create_text(w - 8, cy, text="R", fill="#8aa3bc", font=("Segoe UI", 6))
+        fs = sf(6, k)
+        self.create_text(cx, 8 * k, text="Front", fill="#8aa3bc", font=("Segoe UI", fs))
+        self.create_text(cx, h - 7 * k, text="Rear", fill="#6b849c", font=("Segoe UI", fs))
+        self.create_text(8 * k, cy, text="L", fill="#8aa3bc", font=("Segoe UI", fs))
+        self.create_text(w - 8 * k, cy, text="R", fill="#8aa3bc", font=("Segoe UI", fs))
 
-        pad = 9
+        pad = 9 * k
         dx = pad + ((self.px + 1.0) * 0.5) * (w - 2 * pad)
         dy = pad + ((1.0 - self.py) * 0.5) * (h - 2 * pad)
-        self.create_oval(dx - 5, dy - 5, dx + 5, dy + 5, fill="#6e2320", outline="")
-        self.create_oval(dx - 3.5, dy - 3.5, dx + 3.5, dy + 3.5, fill=VM_CORAL, outline="#ffb0a8", width=1)
+        r_out = 5 * k
+        r_in = 3.5 * k
+        self.create_oval(dx - r_out, dy - r_out, dx + r_out, dy + r_out, fill="#6e2320", outline="")
+        self.create_oval(dx - r_in, dy - r_in, dx + r_in, dy + r_in, fill=VM_CORAL, outline="#ffb0a8", width=1)
 
 
 class MiniWidthSlider(tk.Canvas):
-    """Clean slim vertical FX/Width bar next to SurroundPanPad (replaces chunky tk.Scale)."""
-    def __init__(self, parent, width: int, height: int, initial: float, on_change: Callable[[float], None]):
+    """Clean slim vertical FX/Width bar next to SurroundPanPad."""
+    def __init__(self, parent, width: int, height: int, initial: float,
+                 on_change: Callable[[float], None], scale: float = 1.0):
         super().__init__(parent, width=width, height=height, bg=VM_BG_PANEL,
                          highlightthickness=0, cursor="hand2")
         self.w = width
         self.h = height
+        self.scale = scale
         self.val = max(0.0, min(1.0, float(initial)))
         self.on_change = on_change
         self.bind("<Button-1>", self._on_mouse)
@@ -419,9 +441,9 @@ class MiniWidthSlider(tk.Canvas):
             self.on_change(self.val)
 
     def _on_mouse(self, event):
-        pad = 4
+        pad = 4 * self.scale
         yc = max(pad, min(self.h - pad, event.y))
-        nv = round(1.0 - (yc - pad) / (self.h - 2 * pad), 2)
+        nv = round(1.0 - (yc - pad) / max(1.0, self.h - 2 * pad), 2)
         if nv != self.val:
             self.val = nv
             self._redraw()
@@ -429,27 +451,28 @@ class MiniWidthSlider(tk.Canvas):
 
     def _redraw(self):
         self.delete("all")
-        draw_rounded_rect(self, 2, 1, self.w - 2, self.h - 1, 2, fill=VM_BG_WELL, outline="#394c5f")
-        pad = 4
+        k = self.scale
+        m = 2 * k
+        draw_rounded_rect(self, m, 1, self.w - m, self.h - 1, 2 * k, fill=VM_BG_WELL, outline="#394c5f")
+        pad = 4 * k
         y_val = pad + (1.0 - self.val) * (self.h - 2 * pad)
-        self.create_rectangle(4, y_val, self.w - 4, self.h - 3, fill=VM_MINT, outline="")
-        self.create_rectangle(2, y_val - 2, self.w - 2, y_val + 2, fill="#dce7f2", outline="#1e2934")
+        self.create_rectangle(3.5 * k, y_val, self.w - 3.5 * k, self.h - 3 * k, fill=VM_MINT, outline="")
+        self.create_rectangle(m, y_val - 2 * k, self.w - m, y_val + 2 * k, fill="#dce7f2", outline="#1e2934")
 
 
 class MiniAppRow(tk.Canvas):
-    """
-    Ultra-clean single-Canvas Windows Per-App Volume Row (identical to VB Potato's
-    Steam / Discord / Opera / Edge / Viber sliders + crisp rounded [M] button!).
-    """
+    """Clean single-Canvas Windows Per-App Volume Row with proportional scaling."""
     def __init__(self, parent, width: int, height: int, app_name: str, proc_name: str,
                  volume: float, muted: bool,
                  on_volume: Callable[[float], None],
-                 on_mute: Callable[[bool], None]):
+                 on_mute: Callable[[bool], None],
+                 scale: float = 1.0):
         super().__init__(parent, width=width, height=height, bg=VM_BG_PANEL,
                          highlightthickness=0, cursor="hand2")
         self.w = width
         self.h = height
-        self.app_name = app_name[:13]
+        self.scale = scale
+        self.app_name = app_name[:14]
         self.proc_name = proc_name.lower()
         self.volume = max(0.0, min(1.0, float(volume)))
         self.muted = bool(muted)
@@ -478,7 +501,7 @@ class MiniAppRow(tk.Canvas):
         return VM_MINT
 
     def _in_mute_box(self, x: float, y: float) -> bool:
-        return x >= self.w - 17 and y >= 10
+        return x >= self.w - 17 * self.scale and y >= 10 * self.scale
 
     def _on_press(self, event):
         if self._in_mute_box(event.x, event.y):
@@ -494,7 +517,7 @@ class MiniAppRow(tk.Canvas):
             self._update_vol_from_x(event.x)
 
     def _update_vol_from_x(self, x: float):
-        x0, x1 = 4.0, self.w - 22.0
+        x0, x1 = 4.0 * self.scale, self.w - 22.0 * self.scale
         nv = round(max(0.0, min(1.0, (x - x0) / max(1.0, x1 - x0))), 2)
         if nv != self.volume:
             self.volume = nv
@@ -503,53 +526,48 @@ class MiniAppRow(tk.Canvas):
 
     def _redraw(self):
         self.delete("all")
-        w = self.w
-        # App icon dot + name
-        draw_rounded_rect(self, 2, 2, 10, 10, 2, fill=self._dot_color(), outline="")
-        self.create_text(13, 6, text=self.app_name, anchor="w",
+        w, k = self.w, self.scale
+        fs = sf(6, k)
+        draw_rounded_rect(self, 2 * k, 2 * k, 10 * k, 10 * k, 2 * k, fill=self._dot_color(), outline="")
+        self.create_text(13 * k, 6 * k, text=self.app_name, anchor="w",
                          fill="#c8d9ea" if not self.muted else "#6b8096",
-                         font=("Segoe UI", 6, "bold"))
+                         font=("Segoe UI", fs, "bold"))
 
-        # Clean horizontal thin slider track
-        x0, x1, ty = 4, w - 22, 18
-        self.create_line(x0, ty, x1, ty, fill="#16202a", width=3)
+        x0, x1, ty = 4 * k, w - 22 * k, 18 * k
+        self.create_line(x0, ty, x1, ty, fill="#16202a", width=max(2, int(round(3 * k))))
         vx = x0 + self.volume * (x1 - x0)
         if self.volume > 0.01:
-            self.create_line(x0, ty, vx, ty, fill="#4c647a" if self.muted else VM_MINT, width=2)
-        # Sleek pill slider handle
-        draw_rounded_rect(self, vx - 2.5, ty - 4, vx + 2.5, ty + 4, 1.5,
+            self.create_line(x0, ty, vx, ty, fill="#4c647a" if self.muted else VM_MINT,
+                             width=max(2, int(round(2 * k))))
+        hw = 2.5 * k
+        hh = 4 * k
+        draw_rounded_rect(self, vx - hw, ty - hh, vx + hw, ty + hh, 1.5 * k,
                           fill="#cbd8e6", outline="#202c38", width=1)
 
-        # Crisp rounded [M] mute button on right
         m_bg = VM_CORAL_BG if self.muted else "#212e3b"
         m_bd = VM_CORAL if self.muted else "#485e73"
         m_fg = VM_CORAL_TEXT if self.muted else "#8aa1b8"
-        draw_rounded_rect(self, w - 16, 11, w - 2, 24, 2.5, fill=m_bg, outline=m_bd, width=1)
-        self.create_text(w - 9, 17.5, text="M", fill=m_fg, font=("Segoe UI", 6, "bold"))
+        draw_rounded_rect(self, w - 16 * k, 11 * k, w - 2 * k, 24 * k, 2.5 * k, fill=m_bg, outline=m_bd, width=1)
+        self.create_text(w - 9 * k, 17.5 * k, text="M", fill=m_fg, font=("Segoe UI", fs, "bold"))
 
 
 class VoicemeeterFader(tk.Canvas):
-    """
-    Signature Clean Voicemeeter Potato Glowing Vertical Fader:
-    - Rounded recessed track groove
-    - Soft glowing mint-green (#62dfa7) column <= 0dB, coral-red (#ef5e52) > 0dB
-    - Glassy circular thumb with glowing outer halo & centered live dB text
-    - Vertical 90-degree editable strip/bus label cleanly along the lower shaft
-    """
+    """Signature Clean Voicemeeter Potato Glowing Vertical Fader (Proportionally Scalable)."""
     def __init__(self, parent, width: int, height: int, initial_db: float, label: str,
                  on_change: Callable[[float], None], on_rename: Optional[Callable[[], None]] = None,
-                 bg: str = VM_BG_PANEL):
+                 bg: str = VM_BG_PANEL, scale: float = 1.0):
         super().__init__(parent, width=width, height=height, bg=bg,
                          highlightthickness=0, cursor="hand2")
         self.w = width
         self.h = height
+        self.scale = scale
         self.min_db = -60.0
         self.max_db = 12.0
         self.value_db = max(self.min_db, min(self.max_db, float(initial_db)))
         self.label = label
         self.on_change = on_change
         self.on_rename = on_rename
-        self.pad_y = 14
+        self.pad_y = sc(14, scale)
 
         self.bind("<Button-1>", self._on_mouse)
         self.bind("<B1-Motion>", self._on_mouse)
@@ -574,7 +592,7 @@ class VoicemeeterFader(tk.Canvas):
         return self.h - self.pad_y - ((db - self.min_db) / (self.max_db - self.min_db)) * usable
 
     def _y_to_db(self, y: float) -> float:
-        usable = self.h - 2 * self.pad_y
+        usable = max(1.0, self.h - 2 * self.pad_y)
         yc = max(self.pad_y, min(self.h - self.pad_y, y))
         raw = self.min_db + ((self.h - self.pad_y - yc) / usable) * (self.max_db - self.min_db)
         if abs(raw) < 0.7:
@@ -596,40 +614,36 @@ class VoicemeeterFader(tk.Canvas):
 
     def _redraw(self):
         self.delete("all")
+        k = self.scale
         cx = self.w / 2.0
         y_top = self.pad_y
         y_bot = self.h - self.pad_y
         y_val = self._db_to_y(self.value_db)
         y_zero = self._db_to_y(0.0)
-        bar_half = min(8.0, self.w * 0.23)
+        bar_half = min(8.0 * k, self.w * 0.23)
 
-        # Subtle 0 dB unity line
-        self.create_line(3, y_zero, self.w - 3, y_zero, fill="#475d73", width=1)
-
-        # Rounded dark recessed fader channel
-        draw_rounded_rect(self, cx - bar_half, y_top, cx + bar_half, y_bot, 5,
+        self.create_line(3 * k, y_zero, self.w - 3 * k, y_zero, fill="#475d73", width=1)
+        draw_rounded_rect(self, cx - bar_half, y_top, cx + bar_half, y_bot, 5 * k,
                           fill=VM_BG_WELL, outline="#212e3b", width=1)
 
-        # Smooth glowing fader column (Mint <= 0dB, Coral > 0dB)
         boosted = self.value_db > 0.05
         accent = VM_CORAL if boosted else VM_MINT
         if self.value_db > self.min_db + 0.5:
-            draw_rounded_rect(self, cx - bar_half + 1, y_val, cx + bar_half - 1, y_bot - 1, 4,
+            draw_rounded_rect(self, cx - bar_half + 1, y_val, cx + bar_half - 1, y_bot - 1, 4 * k,
                               fill=accent, outline="")
 
-        # Crisp rotated vertical strip/bus label
         lbl_txt = self.label[:11]
         lbl_col = "#122920" if (self.value_db > -38.0 and not boosted) else (
             "#2d1210" if boosted else "#8199b0"
         )
-        self.create_text(cx, y_bot - 7, text=lbl_txt, anchor="w", angle=90,
-                         fill=lbl_col, font=("Segoe UI", 7, "bold"))
+        self.create_text(cx, y_bot - 7 * k, text=lbl_txt, anchor="w", angle=90,
+                         fill=lbl_col, font=("Segoe UI", sf(7, k), "bold"))
 
-        # Glassy circular fader thumb with soft outer halo
-        r = min(13.5, (self.w / 2.0) - 1.5)
-        self.create_oval(cx - r - 1, y_val - r - 1, cx + r + 1, y_val + r + 1,
-                         fill="", outline=accent, width=1.6)
-        self.create_oval(cx - r + 1, y_val - r + 1, cx + r - 1, y_val + r - 1,
+        r = min(13.5 * k, (self.w / 2.0) - 1.5 * k)
+        halo_w = max(1.3, 1.6 * k)
+        self.create_oval(cx - r - k, y_val - r - k, cx + r + k, y_val + r + k,
+                         fill="", outline=accent, width=halo_w)
+        self.create_oval(cx - r + k, y_val - r + k, cx + r - k, y_val + r - k,
                          fill="#3b4f62", outline="#7c97b0", width=1)
 
         if abs(self.value_db) < 0.05:
@@ -638,7 +652,8 @@ class VoicemeeterFader(tk.Canvas):
             db_txt = "-inf"
         else:
             db_txt = f"{self.value_db:.1f}"
-        fsz = 6 if (len(db_txt) >= 4 or r < 12) else 7
+        base_r = r / max(0.5, k)
+        fsz = sf(6 if (len(db_txt) >= 4 or base_r < 12) else 7, k)
         self.create_text(cx, y_val, text=db_txt, fill="#f8fafc", font=("Segoe UI", fsz, "bold"))
 
 
@@ -657,7 +672,7 @@ class SegmentedLedMeter(tk.Canvas):
         seg_h = (height - 4) / float(segments)
         for i in range(segments):
             y1 = height - 2 - i * seg_h
-            y0 = y1 - max(1.8, seg_h - 1.5)
+            y0 = y1 - max(1.8, seg_h - max(1.4, height / 180.0))
             self.rects_l.append(self.create_rectangle(2, y0, mid - 1, y1, fill="#1a242e", outline=""))
             self.rects_r.append(self.create_rectangle(mid + 1, y0, width - 2, y1, fill="#1a242e", outline=""))
 
@@ -669,7 +684,7 @@ class SegmentedLedMeter(tk.Canvas):
             return "#22c55e"
         if frac > 0.62:
             return "#4ade80"
-        return "#b2d8cc"  # Clean Voicemeeter pale silver-mint base
+        return "#b2d8cc"
 
     def set_levels(self, peak_l: float, peak_r: float, clip_l: bool, clip_r: bool):
         lit_l = self.segments if clip_l else int(round(linear_to_db_norm(peak_l) * self.segments))
@@ -685,16 +700,7 @@ class SegmentedLedMeter(tk.Canvas):
 
 
 class CassetteDeckWidget(tk.Frame):
-    """
-    Clean VB Potato Integrated Cassette Tape Deck & LIVE Windows Media Controller!
-    - In LIVE MEDIA mode (automatic when Spotify/YouTube/Browser media is active):
-      Displays live track title, artist, source app, timeline progress, animated reels,
-      and controls Previous (◀◀), Next (▶▶), Play/Pause (▶/❚❚), Stop (■)!
-    - In TAPE mode (or when recording ● / playing a loaded .WAV file):
-      Plays local .WAV audio into routed A1-B3 buses or records live bus audio to WAV!
-    - Click the right badge ('MEDIA' / 'Bus B1') to switch between Media Control & Tape mode
-      or cycle the Record Bus!
-    """
+    """Clean VB Potato Integrated Cassette Tape Deck & LIVE Windows Media Controller (Scalable)."""
     def __init__(self, parent, width: int, height: int,
                  on_select_file: Callable[[], None],
                  on_rewind: Callable[[], None],
@@ -703,22 +709,25 @@ class CassetteDeckWidget(tk.Frame):
                  on_stop: Callable[[], None],
                  on_record: Callable[[], None],
                  on_cycle_rec_bus: Callable[[], None],
-                 on_toggle_mode: Optional[Callable[[], None]] = None):
+                 on_toggle_mode: Optional[Callable[[], None]] = None,
+                 scale: float = 1.0):
         super().__init__(parent, width=width, height=height, bg="#111820", bd=0)
         self.pack_propagate(False)
+        self.scale = scale
         self.on_select_file = on_select_file
         self.on_cycle_rec_bus = on_cycle_rec_bus
         self.on_toggle_mode = on_toggle_mode
         self._reel_angle = 0.0
         self._showing_media = False
 
-        cv_h = height - 26
+        bar_h = sc(26, scale)
+        cv_h = height - bar_h
         self.cv = tk.Canvas(self, width=width, height=cv_h, bg=VM_BG_PANEL,
                             highlightthickness=0, cursor="hand2")
         self.cv.pack(fill=tk.BOTH, expand=True)
         self.cv.bind("<Button-1>", self._on_canvas_click)
 
-        bar = tk.Frame(self, bg="#141d26", height=26)
+        bar = tk.Frame(self, bg="#141d26", height=bar_h)
         bar.pack(fill=tk.X, side=tk.BOTTOM)
         bar.pack_propagate(False)
 
@@ -730,27 +739,29 @@ class CassetteDeckWidget(tk.Frame):
             ("●",  on_record, "red"),
         ]
         self.transport_btns = {}
-        bw = (width - 12) // 5
+        bw = (width - sc(12, scale)) // 5
+        bh = sc(22, scale)
         for sym, cmd, sty in specs:
             pb = PillButton(
-                bar, width=bw, height=22, text=sym, command=cmd,
-                style=sty, font_size=8, radius=3, bg="#141d26",
-                idle_fg="#ef4444" if sym == "●" else ("#8af2c2" if sym == "▶" else "#dce7f2")
+                bar, width=bw, height=bh, text=sym, command=cmd,
+                style=sty, font_size=sf(8, scale), radius=max(2, sc(3, scale)), bg="#141d26",
+                idle_fg="#ef4444" if sym == "●" else ("#8af2c2" if sym == "▶" else "#dce7f2"),
+                scale=scale,
             )
-            pb.pack(side=tk.LEFT, padx=1, pady=2)
+            pb.pack(side=tk.LEFT, padx=max(1, sc(1, scale)), pady=max(1, sc(2, scale)))
             self.transport_btns[sym] = pb
 
         self.update_display("", "00:00", False, False, "B1", 0.0)
 
     def _on_canvas_click(self, event):
         w = self.cv.winfo_width()
-        # Right badge area: switch mode (MEDIA <-> TAPE) or cycle record bus
-        if event.x > w - 56 and 36 <= event.y <= 68:
+        k = self.scale
+        if event.x > w - 56 * k and 36 * k <= event.y <= 68 * k:
             if self._showing_media and self.on_toggle_mode:
                 self.on_toggle_mode()
             else:
                 self.on_cycle_rec_bus()
-        elif event.y <= 35:
+        elif event.y <= 35 * k:
             if self._showing_media and self.on_toggle_mode:
                 self.on_toggle_mode()
             else:
@@ -760,15 +771,16 @@ class CassetteDeckWidget(tk.Frame):
                 self.on_toggle_mode()
 
     def _draw_reel(self, cx: float, cy: float, r: float, angle: float, active: bool):
-        self.cv.create_oval(cx - r, cy - r, cx + r, cy + r, fill="#0e141b", outline="#6c8094", width=1.6)
+        k = self.scale
+        self.cv.create_oval(cx - r, cy - r, cx + r, cy + r, fill="#0e141b", outline="#6c8094", width=1.6 * k)
         self.cv.create_oval(cx - r * 0.42, cy - r * 0.42, cx + r * 0.42, cy + r * 0.42,
                             fill="#d6e0ea" if active else "#8ea3b8", outline="")
-        for k in range(3):
-            a = math.radians(angle + k * 120.0)
+        for idx in range(3):
+            a = math.radians(angle + idx * 120.0)
             self.cv.create_line(
                 cx + math.cos(a) * r * 0.42, cy + math.sin(a) * r * 0.42,
                 cx + math.cos(a) * r * 0.90, cy + math.sin(a) * r * 0.90,
-                fill="#e2ecf5" if active else "#667a8f", width=1.8
+                fill="#e2ecf5" if active else "#667a8f", width=1.8 * k
             )
 
     def update_display(self, filename: str, time_str: str, playing: bool,
@@ -779,23 +791,23 @@ class CassetteDeckWidget(tk.Frame):
         self.cv.delete("all")
         w = int(self.cv["width"])
         h = int(self.cv["height"])
+        k = self.scale
         self._showing_media = media_mode and not recording
 
         spinning = (media_playing if self._showing_media else playing) or recording
         if spinning:
             self._reel_angle = (self._reel_angle + 11.0) % 360.0
 
-        # Outer dark cassette casing
-        draw_rounded_rect(self.cv, 1, 1, w - 1, h - 1, 5, fill="#161f29", outline="#3f5366", width=1)
+        draw_rounded_rect(self.cv, 1, 1, w - 1, h - 1, 5 * k, fill="#161f29", outline="#3f5366", width=1)
 
-        # Top Label Strip: Live Media (Spotify/YouTube) OR Vintage Cream WAV Cassette Label
         if recording:
-            draw_rounded_rect(self.cv, 7, 6, w - 7, 34, 3, fill="#efe7d2", outline="#8c3333", width=1)
+            draw_rounded_rect(self.cv, 7 * k, 6 * k, w - 7 * k, 34 * k, 3 * k, fill="#efe7d2", outline="#8c3333", width=1)
             l1 = f"● RECORDING Bus {rec_bus_code}..."
             l2 = filename or "Saving WAV to Recordings/"
             c1, c2 = "#c81e1e", "#475569"
         elif self._showing_media:
-            draw_rounded_rect(self.cv, 7, 6, w - 7, 34, 3, fill="#192c33", outline=VM_MINT if media_playing else "#476075", width=1)
+            draw_rounded_rect(self.cv, 7 * k, 6 * k, w - 7 * k, 34 * k, 3 * k, fill="#192c33",
+                              outline=VM_MINT if media_playing else "#476075", width=1)
             icon = "♪ " if media_playing else "❚❚ "
             l1 = f"{icon}{(media_title or 'Media Active')[:26]}"
             artist_part = (media_artist[:18] if media_artist else "Playing")
@@ -804,48 +816,48 @@ class CassetteDeckWidget(tk.Frame):
             c1 = VM_MINT_TEXT if media_playing else "#d4e3f0"
             c2 = "#88b8cc"
         elif filename:
-            draw_rounded_rect(self.cv, 7, 6, w - 7, 34, 3, fill="#efe7d2", outline="#586a7d", width=1)
+            draw_rounded_rect(self.cv, 7 * k, 6 * k, w - 7 * k, 34 * k, 3 * k, fill="#efe7d2", outline="#586a7d", width=1)
             l1, l2 = f"{'▶ ' if playing else ''}{filename[:26]}", "Click label to load another WAV"
             c1, c2 = "#111827", "#475569"
         else:
-            draw_rounded_rect(self.cv, 7, 6, w - 7, 34, 3, fill="#efe7d2", outline="#586a7d", width=1)
+            draw_rounded_rect(self.cv, 7 * k, 6 * k, w - 7 * k, 34 * k, 3 * k, fill="#efe7d2", outline="#586a7d", width=1)
             l1, l2 = "Click to Select Audio file for Playback", "Or play Spotify/YouTube for Live Media"
             c1, c2 = "#1e293b", "#475569"
 
-        self.cv.create_text(11, 14, text=l1, anchor="w", fill=c1, font=("Segoe UI", 7, "bold"))
-        self.cv.create_text(11, 26, text=l2, anchor="w", fill=c2, font=("Segoe UI", 6))
+        self.cv.create_text(11 * k, 14 * k, text=l1, anchor="w", fill=c1, font=("Segoe UI", sf(7, k), "bold"))
+        self.cv.create_text(11 * k, 26 * k, text=l2, anchor="w", fill=c2, font=("Segoe UI", sf(6, k)))
 
-        # Center tape window + VB Potato left colored stripes
-        draw_rounded_rect(self.cv, 10, 39, w - 10, 70, 3, fill="#0e141c", outline="#384b5e", width=1)
+        draw_rounded_rect(self.cv, 10 * k, 39 * k, w - 10 * k, 70 * k, 3 * k, fill="#0e141c", outline="#384b5e", width=1)
         for idx, stripe_col in enumerate(("#3b82f6", "#22d3ee", "#4ade80", "#facc15", "#f97316", "#ef4444")):
-            sy = 43 + idx * 4
-            self.cv.create_line(14, sy, 32, sy, fill=stripe_col, width=2)
+            sy = (43 + idx * 4) * k
+            self.cv.create_line(14 * k, sy, 32 * k, sy, fill=stripe_col, width=max(1.5, 2 * k))
 
-        self._draw_reel(52, 54.5, 10.5, self._reel_angle, spinning)
-        self._draw_reel(w - 66, 54.5, 10.5, self._reel_angle, spinning)
+        self._draw_reel(52 * k, 54.5 * k, 10.5 * k, self._reel_angle, spinning)
+        self._draw_reel(w - 66 * k, 54.5 * k, 10.5 * k, self._reel_angle, spinning)
 
-        # Center digital counter
-        draw_rounded_rect(self.cv, 70, 44, w - 84, 65, 2, fill="#1a242e", outline="#2e3f50", width=1)
+        draw_rounded_rect(self.cv, 70 * k, 44 * k, w - 84 * k, 65 * k, 2 * k, fill="#1a242e", outline="#2e3f50", width=1)
         timer_col = VM_CORAL if recording else (VM_MINT if spinning else "#dce7f2")
-        self.cv.create_text((70 + w - 84) / 2, 54.5, text=time_str, fill=timer_col, font=("Consolas", 9, "bold"))
+        self.cv.create_text((70 * k + w - 84 * k) / 2.0, 54.5 * k, text=time_str,
+                            fill=timer_col, font=("Consolas", sf(9, k), "bold"))
 
-        # Right Badge: Cyan 'MEDIA' badge (in Media mode) OR Red 'Bus B1' badge (in Tape/Rec mode)
         if self._showing_media:
-            draw_rounded_rect(self.cv, w - 48, 44, w - 14, 65, 2, fill="#16333d", outline=VM_CYAN, width=1)
-            self.cv.create_text(w - 31, 49.5, text="LIVE", fill=VM_CYAN_TEXT, font=("Segoe UI", 5, "bold"))
-            self.cv.create_text(w - 31, 59, text=(media_app[:5].upper() or "MEDIA"), fill="#ffffff", font=("Segoe UI", 6, "bold"))
+            draw_rounded_rect(self.cv, w - 48 * k, 44 * k, w - 14 * k, 65 * k, 2 * k,
+                              fill="#16333d", outline=VM_CYAN, width=1)
+            self.cv.create_text(w - 31 * k, 49.5 * k, text="LIVE", fill=VM_CYAN_TEXT, font=("Segoe UI", sf(5, k), "bold"))
+            self.cv.create_text(w - 31 * k, 59 * k, text=(media_app[:5].upper() or "MEDIA"),
+                                fill="#ffffff", font=("Segoe UI", sf(6, k), "bold"))
         else:
-            draw_rounded_rect(self.cv, w - 48, 44, w - 14, 65, 2, fill="#24191e", outline="#8c3333", width=1)
-            self.cv.create_text(w - 31, 49.5, text="Bus", fill="#e57c73", font=("Segoe UI", 5))
-            self.cv.create_text(w - 31, 59, text=rec_bus_code, fill="#f87171", font=("Segoe UI", 7, "bold"))
+            draw_rounded_rect(self.cv, w - 48 * k, 44 * k, w - 14 * k, 65 * k, 2 * k,
+                              fill="#24191e", outline="#8c3333", width=1)
+            self.cv.create_text(w - 31 * k, 49.5 * k, text="Bus", fill="#e57c73", font=("Segoe UI", sf(5, k)))
+            self.cv.create_text(w - 31 * k, 59 * k, text=rec_bus_code, fill="#f87171", font=("Segoe UI", sf(7, k), "bold"))
 
-        # Bottom bridge strip + progress bar
-        draw_rounded_rect(self.cv, 7, 75, w - 7, h - 5, 3, fill="#222f3c", outline="#374a5d", width=1)
-        bar_w = int((w - 22) * max(0.0, min(1.0, progress)))
-        self.cv.create_rectangle(11, 79, w - 11, 83, fill="#111922", outline="")
+        draw_rounded_rect(self.cv, 7 * k, 75 * k, w - 7 * k, h - 5 * k, 3 * k, fill="#222f3c", outline="#374a5d", width=1)
+        bar_w = int((w - 22 * k) * max(0.0, min(1.0, progress)))
+        self.cv.create_rectangle(11 * k, 79 * k, w - 11 * k, 83 * k, fill="#111922", outline="")
         if bar_w > 0:
             fill_c = VM_CORAL if recording else (VM_CYAN if self._showing_media else VM_MINT)
-            self.cv.create_rectangle(11, 79, 11 + bar_w, 83, fill=fill_c, outline="")
+            self.cv.create_rectangle(11 * k, 79 * k, 11 * k + bar_w, 83 * k, fill=fill_c, outline="")
 
         if self._showing_media:
             left_foot = f"MEDIA · {media_app or 'System'}"
@@ -853,10 +865,9 @@ class CassetteDeckWidget(tk.Frame):
         else:
             left_foot = "48000 Hz"
             right_foot = "2 Ch  WAV"
-        self.cv.create_text(14, h - 12, text=left_foot, anchor="w", fill="#cbd8e6", font=("Consolas", 7))
-        self.cv.create_text(w - 14, h - 12, text=right_foot, anchor="e", fill="#cbd8e6", font=("Consolas", 7))
+        self.cv.create_text(14 * k, h - 12 * k, text=left_foot, anchor="w", fill="#cbd8e6", font=("Consolas", sf(7, k)))
+        self.cv.create_text(w - 14 * k, h - 12 * k, text=right_foot, anchor="e", fill="#cbd8e6", font=("Consolas", sf(7, k)))
 
-        # Update Play/Pause symbol dynamically in Media mode
         play_btn = self.transport_btns["▶"]
         if self._showing_media:
             play_btn.set_state(active=media_playing, text="❚❚" if media_playing else "▶")

@@ -11,6 +11,7 @@ OpenMixer Potato — Versioned Elevated Windows Installer & Updater (OpenMixer_S
 """
 
 import ctypes
+import hashlib
 import json
 import os
 import sys
@@ -30,9 +31,17 @@ _src = os.path.join(os.path.dirname(_here), "src")
 if os.path.isdir(_src) and _src not in sys.path:
     sys.path.insert(0, _src)
 
-from version import APP_NAME, APP_VERSION, APP_VERSION_TAG
+from version import (
+    APP_NAME,
+    APP_VERSION,
+    APP_VERSION_TAG,
+    AUDIO_SERVICE_VERSION,
+    UI_APP_VERSION,
+    USBIP_DRIVER_VERSION,
+)
 from virtual_ports import (
     USBIP_UNINSTALLER,
+    check_pnp_6_ports,
     get_usbip_driver_health,
     paced_attach_all_6_ports,
     reset_usbip_root_hub_if_broken,
@@ -168,6 +177,128 @@ def register_uninstaller(install_dir: str, exe_path: str, icon_path: str, uninst
         pass
 
 
+def sha256_file(path: str) -> str:
+    if not path or not os.path.isfile(path):
+        return ""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_install_manifest(target_dir: str) -> dict:
+    p = os.path.join(target_dir, "install_manifest.json")
+    if not os.path.isfile(p):
+        return {}
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_install_manifest(target_dir: str, dst_exe: str, drv_exe: str):
+    manifest = {
+        "app_version": APP_VERSION,
+        "ui_app_version": UI_APP_VERSION,
+        "audio_service_version": AUDIO_SERVICE_VERSION,
+        "usbip_driver_version": USBIP_DRIVER_VERSION,
+        "app_sha256": sha256_file(dst_exe),
+        "audio_service_sha256": sha256_file(drv_exe),
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        with open(os.path.join(target_dir, "install_manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+    except Exception:
+        pass
+
+
+def probe_system_audio_drivers() -> dict:
+    """Queries live WHQL usbip-win2 + OpenMixerAudio service + PnP Code-43 health once."""
+    health = get_usbip_driver_health()
+    _, _, has_c43 = check_pnp_6_ports()
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    rc_svc = subprocess.run(
+        ["sc.exe", "query", "OpenMixerAudio"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=5, startupinfo=si, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ).returncode
+    return {"health": health, "has_c43": has_c43, "svc_exists": (rc_svc == 0)}
+
+
+def analyze_update_diff(
+    target_dir: str,
+    reg_version: str = "",
+    live_probe: bool = True,
+    cached_probe: dict | None = None,
+) -> dict:
+    """
+    Compares bundled v0.7 components against the existing target_dir + live system state
+    so untouched drivers/ports are cleanly skipped during app/UI-only updates.
+    """
+    inst_exe = os.path.join(target_dir, "OpenMixer.exe") if target_dir else ""
+    inst_drv = os.path.join(target_dir, "driver", "OpenMixerAudioService.exe") if target_dir else ""
+    manifest = read_install_manifest(target_dir) if target_dir else {}
+
+    src_exe = get_bundled_resource("OpenMixer.exe")
+    src_drv = get_bundled_resource("OpenMixerAudioService.exe")
+
+    has_exe = bool(inst_exe and os.path.isfile(inst_exe))
+    has_drv = bool(inst_drv and os.path.isfile(inst_drv))
+    is_upgrade = has_exe or bool(manifest)
+
+    app_sha_same = bool(has_exe and src_exe and sha256_file(inst_exe) == sha256_file(src_exe))
+    app_needs_update = (not has_exe) or (manifest.get("app_version") != APP_VERSION) or (not app_sha_same)
+
+    if cached_probe is not None:
+        health = cached_probe["health"]
+        has_c43 = cached_probe["has_c43"]
+        svc_exists = cached_probe["svc_exists"]
+    elif live_probe:
+        pr = probe_system_audio_drivers()
+        health = pr["health"]
+        has_c43 = pr["has_c43"]
+        svc_exists = pr["svc_exists"]
+    else:
+        health = {"healthy": True, "filter_running": True, "need_reboot": False}
+        has_c43 = False
+        svc_exists = True
+
+    manifest_usbip = manifest.get("usbip_driver_version", "")
+    usbip_ver_ok = (manifest_usbip == USBIP_DRIVER_VERSION) or (not manifest and is_upgrade)
+    usbip_needs_update = not (
+        bool(health.get("healthy")) and bool(health.get("filter_running"))
+        and not bool(health.get("need_reboot")) and usbip_ver_ok
+    )
+
+    drv_sha_same = bool(has_drv and src_drv and sha256_file(inst_drv) == sha256_file(src_drv))
+    manifest_svc = manifest.get("audio_service_version", "")
+    svc_ver_ok = (manifest_svc == AUDIO_SERVICE_VERSION) or drv_sha_same
+    ports_needs_update = not (
+        has_drv and svc_ver_ok and svc_exists and (not has_c43) and (not usbip_needs_update)
+    )
+
+    any_drv = usbip_needs_update or ports_needs_update
+    prev_lbl = f"v{manifest.get('app_version') or reg_version or 'korábbi'}" if is_upgrade else "nincs"
+    lines = [
+        f"• Alkalmazás (UI / OpenMixer.exe):  {'Frissítés (' + prev_lbl + ' → ' + APP_VERSION_TAG + ')' if app_needs_update else 'Naprakész (' + APP_VERSION_TAG + ')'}",
+        f"• WHQL Driver (usbip-win2):         {'Telepítés / Javítás (' + USBIP_DRIVER_VERSION + ')' if usbip_needs_update else 'Változatlan (' + USBIP_DRIVER_VERSION + ' aktív) — kihagyva'}",
+        f"• 6 Hangport (OpenMixerAudio):      {'Telepítés / Frissítés (v' + AUDIO_SERVICE_VERSION + ')' if ports_needs_update else 'Változatlan (v' + AUDIO_SERVICE_VERSION + ' aktív) — kihagyva'}",
+    ]
+    return {
+        "is_upgrade": is_upgrade,
+        "app_needs_update": app_needs_update,
+        "usbip_needs_update": usbip_needs_update,
+        "ports_needs_update": ports_needs_update,
+        "any_driver_or_port_change": any_drv,
+        "summary_lines": lines,
+    }
+
+
 def stop_running_openmixer():
     """Cleanly terminates any running OpenMixer.exe so the binary can be updated safely."""
     try:
@@ -186,8 +317,8 @@ def stop_running_openmixer():
 class OpenMixerInstallerApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.w = 590
-        self.h = 534
+        self.w = 604
+        self.h = 612
         self.root.title(f"{APP_NAME} {APP_VERSION_TAG} — Telepítő & Frissítő")
         self.root.configure(bg=BG_MAIN)
         self.root.resizable(False, False)
@@ -231,6 +362,9 @@ class OpenMixerInstallerApp:
         self.needs_reboot = False
         self.port_verify_summary = ""
         self.installed_exe_path = ""
+        self.last_diff: dict = {}
+        self.live_diff_probe = True
+        self._cached_sys_probe: dict | None = probe_system_audio_drivers()
         self._ui_queue: "queue.Queue[tuple]" = queue.Queue()
 
         self._build_ui()
@@ -262,9 +396,19 @@ class OpenMixerInstallerApp:
 
         self.mode_banner = tk.Label(
             body, text="", font=("Segoe UI", 8, "bold"),
-            bg=CYAN_BG, fg=CYAN, anchor="w", justify="left", wraplength=524, padx=10, pady=6
+            bg=CYAN_BG, fg=CYAN, anchor="w", justify="left", wraplength=540, padx=10, pady=6
         )
-        self.mode_banner.pack(fill=tk.X, pady=(0, 10))
+        self.mode_banner.pack(fill=tk.X, pady=(0, 8))
+
+        diff_box = tk.Frame(body, bg=BG_WELL, bd=1, relief=tk.SOLID, padx=10, pady=6)
+        diff_box.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(diff_box, text="VERZIÓ-KÜLÖNBSÉG (SMART DIFF) ELEMZÉS:", font=("Segoe UI", 7, "bold"),
+                 fg=TEXT_DIM, bg=BG_WELL, anchor="w").pack(fill=tk.X)
+        self.lbl_diff = tk.Label(
+            diff_box, text="", font=("Consolas", 8),
+            fg=TEXT_MAIN, bg=BG_WELL, anchor="w", justify="left"
+        )
+        self.lbl_diff.pack(fill=tk.X, pady=(2, 0))
 
         tk.Label(body, text="Telepítési / Frissítési mappa:", font=("Segoe UI", 9, "bold"),
                  fg=TEXT_MAIN, bg=BG_MAIN, anchor="w").pack(fill=tk.X, pady=(0, 5))
@@ -353,6 +497,11 @@ class OpenMixerInstallerApp:
         target = self.install_dir_var.get().strip()
         existing_exe = os.path.isfile(os.path.join(target, "OpenMixer.exe")) if target else False
         existing_cfg = os.path.isfile(os.path.join(target, "openmixer_config.json")) if target else False
+        diff = analyze_update_diff(
+            target, self.reg_version, live_probe=self.live_diff_probe,
+            cached_probe=(self._cached_sys_probe if self.live_diff_probe else None),
+        )
+        self.last_diff = diff
 
         if existing_exe or (self.reg_install_dir and os.path.normcase(target) == os.path.normcase(self.reg_install_dir)):
             self.is_update_mode = True
@@ -363,6 +512,11 @@ class OpenMixerInstallerApp:
                 text=f"↻  Meglévő telepítés észlelve ({prev_v} → {APP_VERSION_TAG}) · {cfg_note}",
                 bg=CYAN_BG, fg=CYAN
             )
+            self.setup_ports_var.set(bool(diff["any_driver_or_port_change"]))
+            if diff["any_driver_or_port_change"]:
+                self.chk_ports.config(text="OpenMixer hangportok / driver frissítése és javítása (változás észlelve)")
+            else:
+                self.chk_ports.config(text="Hangportok / driverek újratelepítése (változatlan — kihagyva, gyors frissítés)")
             self.btn_install.config(text=f"Frissítés ({APP_VERSION_TAG})", bg="#1d5f7a", activebackground="#257a9c")
         else:
             self.is_update_mode = False
@@ -371,7 +525,11 @@ class OpenMixerInstallerApp:
                 text=f"✦  Új telepítés ({APP_VERSION_TAG}) · A driverek és a 6 hangport automatikusan települnek.",
                 bg=MINT_BG, fg=MINT
             )
+            self.setup_ports_var.set(True)
+            self.chk_ports.config(text="OpenMixer saját virtuális hangportok automatikus telepítése (6 port)")
             self.btn_install.config(text=f"Telepítés ({APP_VERSION_TAG})", bg="#1e6b4f", activebackground="#278a66")
+
+        self.lbl_diff.config(text="\n".join(diff["summary_lines"]))
 
     def _set_progress(self, frac: float):
         self.prog_cv.delete("all")
@@ -634,6 +792,11 @@ class OpenMixerInstallerApp:
 
             if self.setup_ports_var.get():
                 self._install_drivers_and_ports(target_dir, dst_exe)
+            elif self.is_update_mode:
+                self.port_verify_summary = "✓ Csak az alkalmazás/UI frissült — a meglévő 6 OpenMixer hangport és WHQL driver változatlan maradt!"
+
+            drv_exe_installed = os.path.join(target_dir, "driver", "OpenMixerAudioService.exe")
+            write_install_manifest(target_dir, dst_exe, drv_exe_installed)
 
             self._ui_update(0.84, "Eltávolító (Uninstall.bat) frissítése…")
             desktop_lnk = os.path.join(os.path.expanduser("~"), "Desktop", "OpenMixer Potato.lnk")
