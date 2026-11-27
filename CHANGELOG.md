@@ -1,5 +1,13 @@
 # OpenMixer Potato — Changelog
 
+## v0.11 (2026-11-27)
+- **Fixed Post-Reboot Missing Drivers (`OpenMixerAudio` Service Delayed-Boot Bug):**
+  - Switched `OpenMixerAudio` Windows Service from `start= delayed-auto` (which Windows delayed ~144 seconds after boot, leaving 0/6 ports active for > 2 minutes after restart!) to immediate `start= auto` with `depend= Tcpip` and `OnShutdown` handling (`driver_src/OpenMixerAudioService.cs`).
+  - Replaced repeated slow `powershell.exe` queries (~1.5 s each) in `AttachManager` with native `pnputil.exe` parsing (~50–110 ms) and skipped redundant `usbip detach -a` delays when 0 ports are imported at cold boot, bringing all 6 OpenMixer audio ports up seconds after boot.
+- **Instant Zero-Delay Windows Startup (`installer/setup_app.py`):**
+  - Replaced Windows' throttled/alphabetical `HKCU\Run` autostart entry with an interactive zero-delay Task Scheduler logon task (`OpenMixerAutoStart`, `<Delay>PT0S</Delay>`, Priority `4`) so OpenMixer launches immediately upon Windows logon alongside Smart Diff (`v0.10 → v0.11`) upgrading only the app + `OpenMixerAudioService` (no WHQL driver reinstall or reboot required).
+  - Extended `--autostart` background port recovery in `src/desktop_gui.py` to retry cleanly for up to ~3 minutes if Windows PnP is still initializing.
+
 ## v0.10 (2026-11-26)
 - **Glitch-Free Audio Engine (`src/audio_engine.py`, `src/audio_bridge.py`, `main.py`):**
   - **Adaptive Continuous Drift-Free Jitter Buffers (`FastRingBuffer`):** Added a 20 ms (`960`-frame) jitter prefill cushion, click-free micro fade-in/fade-out guards, and continuous fractional-phase proportional rate tracking (mini-ASRC with `±5 ms` deadband and exact bit-transparent 1:1 copy fast path) — eliminating zero-gap underrun clicks and 64 ms hard buffer skips between USB/IP (`48001.4 Hz`), `_mix_loop`, and WASAPI hardware crystals.

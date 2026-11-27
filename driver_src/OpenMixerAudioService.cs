@@ -18,6 +18,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.ServiceProcess;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace OpenMixerAudio
@@ -1053,31 +1054,43 @@ namespace OpenMixerAudio
         public static bool HasWedgedRootHubDevices()
         {
             string o;
-            RunCmd(
-                "powershell.exe",
-                "-NoProfile -ExecutionPolicy Bypass -Command \"$bad=$false; $hub=(Get-PnpDeviceProperty -InstanceId 'ROOT\\USB\\0001' -KeyName DEVPKEY_Device_Children -EA SilentlyContinue).Data; foreach($rh in $hub){ $kids=(Get-PnpDeviceProperty -InstanceId $rh -KeyName DEVPKEY_Device_Children -EA SilentlyContinue).Data; foreach($k in $kids){ $kd=Get-PnpDevice -InstanceId $k -EA SilentlyContinue; $kp=(Get-PnpDeviceProperty -InstanceId $k -KeyName DEVPKEY_Device_ProblemCode -EA SilentlyContinue).Data; if($k -match 'VID_0000' -or ($kp -ne $null -and $kp -ne 0) -or ($kd -and $kd.Status -ne 'OK')){ $bad=$true } } }; Write-Output $bad\"",
-                out o,
-                10000
-            );
-            return o.Trim().Equals("True", StringComparison.OrdinalIgnoreCase);
+            RunCmd("pnputil.exe", "/enum-devices /connected /problem", out o, 8000);
+            if (string.IsNullOrWhiteSpace(o)) return false;
+            string low = o.ToUpperInvariant();
+            return low.Contains("VID_0000") || low.Contains("VID_FFFF&PID_D00") || low.Contains("ROOT\\USB\\0001");
+        }
+
+        public static HashSet<string> ParseOkPidsFromPnputil(string pnputilOutput)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(pnputilOutput)) return set;
+
+            string[] blocks = Regex.Split(pnputilOutput, @"\r?\n\s*\r?\n");
+            foreach (string blk in blocks)
+            {
+                Match m = Regex.Match(blk, @"VID_FFFF&PID_(D00[1-6])\b", RegexOptions.IgnoreCase);
+                if (!m.Success) continue;
+                if (blk.IndexOf("Problem Code:", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                if (Regex.IsMatch(blk, @"Status:\s*(Problem|Disconnected|Stopped)", RegexOptions.IgnoreCase)) continue;
+                set.Add(m.Groups[1].Value.ToUpperInvariant());
+            }
+            return set;
         }
 
         public static HashSet<string> GetOkPids()
         {
-            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string o;
-            RunCmd(
-                "powershell.exe",
-                "-NoProfile -ExecutionPolicy Bypass -Command \"$devs=Get-PnpDevice -Class MEDIA -PresentOnly -EA SilentlyContinue | Where-Object { $_.InstanceId -match 'VID_FFFF&PID_D00([1-6])' }; foreach($d in $devs){ $pr=(Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_ProblemCode -EA SilentlyContinue).Data; if($d.Status -eq 'OK' -and ($pr -eq $null -or $pr -eq 0)){ if($d.InstanceId -match 'PID_(D00[1-6])'){ Write-Output $matches[1] } } }\"",
-                out o,
-                10000
-            );
-            foreach (var line in o.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
-            {
-                string t = line.Trim();
-                if (t.StartsWith("D00")) set.Add(t);
-            }
-            return set;
+            RunCmd("pnputil.exe", "/enum-devices /connected /class MEDIA", out o, 8000);
+            return ParseOkPidsFromPnputil(o);
+        }
+
+        public static bool HasAnyImportedUsbipPorts()
+        {
+            if (!File.Exists(UsbipExe)) return false;
+            string o;
+            RunCmd(UsbipExe, "port", out o, 5000);
+            if (string.IsNullOrWhiteSpace(o)) return false;
+            return Regex.IsMatch(o, @"(?m)^Port\s+\d+\s*:");
         }
 
         public static void HealAllPortsPaced(CableSpec[] cables, Func<bool> shouldContinue, string receiveMode)
@@ -1098,10 +1111,10 @@ namespace OpenMixerAudio
             {
                 Logger.Info("Detected wedged VID_0000/Code-43 children on ROOT\\USB\\0001 -> resetting USB/IP host controller...");
                 RunCmd(UsbipExe, "detach -a", out o, 8000);
-                Thread.Sleep(500);
+                Thread.Sleep(400);
                 RunCmd("pnputil.exe", "/restart-device \"ROOT\\USB\\0001\"", out o, 15000);
                 Logger.Info("pnputil /restart-device ROOT\\USB\\0001: " + o.Replace("\r", " ").Replace("\n", " "));
-                Thread.Sleep(3000);
+                Thread.Sleep(2500);
             }
 
             var currentOk = GetOkPids();
@@ -1111,8 +1124,11 @@ namespace OpenMixerAudio
                 return;
             }
 
-            RunCmd(UsbipExe, "detach -a", out o, 8000);
-            Thread.Sleep(1500);
+            if (HasAnyImportedUsbipPorts())
+            {
+                RunCmd(UsbipExe, "detach -a", out o, 8000);
+                Thread.Sleep(800);
+            }
 
             foreach (var c in cables)
             {
@@ -1132,7 +1148,7 @@ namespace OpenMixerAudio
                             ok = true;
                             break;
                         }
-                        Thread.Sleep(450);
+                        Thread.Sleep(180);
                     }
                     if (!ok)
                     {
@@ -1141,11 +1157,11 @@ namespace OpenMixerAudio
                         RunCmd(UsbipExe, "port", out portOut, 5000);
                         string pnum = FindPortForBus(portOut, c.BusId);
                         if (pnum != null) RunCmd(UsbipExe, "detach -p " + pnum, out o, 5000);
-                        Thread.Sleep(1200);
+                        Thread.Sleep(800);
                     }
                 }
                 Logger.Info(string.Format("Paced attach {0} ({1}): OK={2}", c.BusId, c.Name, ok));
-                Thread.Sleep(500);
+                Thread.Sleep(150);
             }
         }
 
@@ -1203,7 +1219,7 @@ namespace OpenMixerAudio
             {
                 _attachWatchdog = new Thread(() =>
                 {
-                    Thread.Sleep(1500);
+                    Thread.Sleep(400);
                     AttachManager.HealAllPortsPaced(Cables, () => _running, ReceiveMode);
                     int cycles = 0;
                     while (_running)
@@ -1257,9 +1273,10 @@ namespace OpenMixerAudio
     internal sealed class OpenMixerWinService : ServiceBase
     {
         private readonly OpenMixerEngineRuntime _rt = new OpenMixerEngineRuntime();
-        public OpenMixerWinService() { ServiceName = "OpenMixerAudio"; CanStop = true; }
+        public OpenMixerWinService() { ServiceName = "OpenMixerAudio"; CanStop = true; CanShutdown = true; }
         protected override void OnStart(string[] args) { _rt.Start(false, true); }
         protected override void OnStop() { _rt.Stop(); }
+        protected override void OnShutdown() { _rt.Stop(); }
     }
 
     internal static class Program
@@ -1306,7 +1323,26 @@ namespace OpenMixerAudio
                 Console.Error.WriteLine("FAIL ring buffer");
                 return 7;
             }
-            Console.WriteLine("SELF_TEST_OK: 6 unidirectional UAC2 descriptors (145B Speaker-only / 145B Mic-only) & AudioRingBuffer verified.");
+
+            string samplePnputil =
+                "Instance ID:                USB\\VID_FFFF&PID_D001&MI_00\\3&d8de695&0&0000\r\n" +
+                "Device Description:         OpenMixer Input\r\n" +
+                "Status:                     Started\r\n\r\n" +
+                "Instance ID:                USB\\VID_FFFF&PID_D002&MI_00\\3&287cd4f7&0&0000\r\n" +
+                "Device Description:         OpenMixer Aux Input\r\n" +
+                "Status:                     Problem\r\n" +
+                "Problem Code:               43 (0x2B)\r\n\r\n" +
+                "Instance ID:                USB\\VID_FFFF&PID_D004&MI_00\\3&2f0323d3&0&0000\r\n" +
+                "Device Description:         OpenMixer B1\r\n" +
+                "Status:                     Started\r\n";
+            var parsed = AttachManager.ParseOkPidsFromPnputil(samplePnputil);
+            if (!parsed.Contains("D001") || parsed.Contains("D002") || !parsed.Contains("D004") || parsed.Count != 2)
+            {
+                Console.Error.WriteLine("FAIL pnputil parser");
+                return 8;
+            }
+
+            Console.WriteLine("SELF_TEST_OK: 6 unidirectional UAC2 descriptors (145B Speaker-only / 145B Mic-only), AudioRingBuffer & pnputil parser verified.");
             return 0;
         }
 
@@ -1323,9 +1359,9 @@ namespace OpenMixerAudio
             Exec("sc.exe", "delete OpenMixerAudio");
             Thread.Sleep(600);
 
-            int rc = Exec("sc.exe", string.Format("create OpenMixerAudio binPath= \"\\\"{0}\\\" --service\" start= delayed-auto DisplayName= \"OpenMixer Virtual Audio Ports\"", exePath));
+            int rc = Exec("sc.exe", string.Format("create OpenMixerAudio binPath= \"\\\"{0}\\\" --service\" start= auto DisplayName= \"OpenMixer Virtual Audio Ports\"", exePath));
             if (rc != 0) return rc;
-            Exec("sc.exe", "config OpenMixerAudio depend= Audiosrv/Tcpip");
+            Exec("sc.exe", "config OpenMixerAudio depend= Tcpip");
             Exec("sc.exe", "description OpenMixerAudio \"OpenMixer Potato dedicated single-direction USB Audio 2.0 virtual ports (Playback-only Inputs & Mic-only B1-B3).\"");
             Exec("sc.exe", "failure OpenMixerAudio reset= 60 actions= restart/3000/restart/5000/restart/10000");
             Console.WriteLine("OpenMixerAudio service installed cleanly.");

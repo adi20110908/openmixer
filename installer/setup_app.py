@@ -22,6 +22,8 @@ import shutil
 import subprocess
 import threading
 import winreg
+from typing import Optional
+from xml.sax.saxutils import escape as xml_escape
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
@@ -65,10 +67,83 @@ ORANGE      = "#d9532f"
 UNINSTALL_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenMixerPotato"
 RUN_REG_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_REG_VALUE = "OpenMixerPotato"
+AUTOSTART_TASK_NAME = "OpenMixerAutoStart"
+
+
+def _hidden_run(cmd: list[str], timeout_sec: int = 10) -> int:
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    res = subprocess.run(
+        cmd, capture_output=True, timeout=timeout_sec,
+        startupinfo=si, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    return res.returncode
+
+
+def build_autostart_task_xml(exe_path: str, user_id: Optional[str] = None) -> str:
+    """Builds a UTF-16 Windows Task Scheduler 1.2 XML for zero-delay interactive logon startup."""
+    if not user_id:
+        dom = os.environ.get("USERDOMAIN", "").strip()
+        usr = os.environ.get("USERNAME", "").strip()
+        user_id = f"{dom}\\{usr}" if (dom and usr) else (usr or os.path.basename(os.path.expanduser("~")))
+    work_dir = os.path.dirname(os.path.abspath(exe_path))
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        '  <RegistrationInfo>\n'
+        '    <Description>OpenMixer Potato immediate interactive logon startup</Description>\n'
+        '  </RegistrationInfo>\n'
+        '  <Triggers>\n'
+        '    <LogonTrigger>\n'
+        '      <Enabled>true</Enabled>\n'
+        f'      <UserId>{xml_escape(user_id)}</UserId>\n'
+        '      <Delay>PT0S</Delay>\n'
+        '    </LogonTrigger>\n'
+        '  </Triggers>\n'
+        '  <Principals>\n'
+        '    <Principal id="Author">\n'
+        f'      <UserId>{xml_escape(user_id)}</UserId>\n'
+        '      <LogonType>InteractiveToken</LogonType>\n'
+        '      <RunLevel>LeastPrivilege</RunLevel>\n'
+        '    </Principal>\n'
+        '  </Principals>\n'
+        '  <Settings>\n'
+        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n'
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n'
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n'
+        '    <AllowHardTerminate>true</AllowHardTerminate>\n'
+        '    <StartWhenAvailable>true</StartWhenAvailable>\n'
+        '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n'
+        '    <IdleSettings>\n'
+        '      <StopOnIdleEnd>false</StopOnIdleEnd>\n'
+        '      <RestartOnIdle>false</RestartOnIdle>\n'
+        '    </IdleSettings>\n'
+        '    <AllowStartOnDemand>true</AllowStartOnDemand>\n'
+        '    <Enabled>true</Enabled>\n'
+        '    <Hidden>false</Hidden>\n'
+        '    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n'
+        '    <WakeToRun>false</WakeToRun>\n'
+        '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n'
+        '    <Priority>4</Priority>\n'
+        '  </Settings>\n'
+        '  <Actions Context="Author">\n'
+        '    <Exec>\n'
+        f'      <Command>{xml_escape(exe_path)}</Command>\n'
+        '      <Arguments>--autostart</Arguments>\n'
+        f'      <WorkingDirectory>{xml_escape(work_dir)}</WorkingDirectory>\n'
+        '    </Exec>\n'
+        '  </Actions>\n'
+        '</Task>\n'
+    )
 
 
 def detect_autostart_enabled() -> bool:
-    """Checks whether OpenMixer is registered under HKCU Windows Run startup."""
+    """Checks whether OpenMixerAutoStart scheduled task or legacy HKCU Run startup is active."""
+    try:
+        if _hidden_run(["schtasks.exe", "/Query", "/TN", AUTOSTART_TASK_NAME], timeout_sec=8) == 0:
+            return True
+    except Exception:
+        pass
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_KEY) as key:
             val, _ = winreg.QueryValueEx(key, RUN_REG_VALUE)
@@ -79,20 +154,49 @@ def detect_autostart_enabled() -> bool:
         return False
 
 
-def set_windows_autostart(enabled: bool, exe_path: str):
-    """Registers or removes OpenMixer auto-start entry in HKCU\\...\\Run."""
+def _remove_legacy_run_entry():
     try:
-        if enabled:
-            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
-                winreg.SetValueEx(key, RUN_REG_VALUE, 0, winreg.REG_SZ, f'"{exe_path}" --autostart')
-        else:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
-                try:
-                    winreg.DeleteValue(key, RUN_REG_VALUE)
-                except FileNotFoundError:
-                    pass
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            try:
+                winreg.DeleteValue(key, RUN_REG_VALUE)
+            except FileNotFoundError:
+                pass
     except FileNotFoundError:
         pass
+    except Exception:
+        pass
+
+
+def set_windows_autostart(enabled: bool, exe_path: str):
+    """Configures zero-delay Logon Scheduled Task (PT0S, Priority 4) or cleans up autostart."""
+    _remove_legacy_run_entry()
+    if enabled and exe_path:
+        xml_txt = build_autostart_task_xml(exe_path)
+        fd, xml_path = tempfile.mkstemp(prefix="openmixer_task_", suffix=".xml")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-16") as tf:
+                tf.write(xml_txt)
+            rc = _hidden_run(["schtasks.exe", "/Create", "/TN", AUTOSTART_TASK_NAME, "/XML", xml_path, "/F"], timeout_sec=12)
+            if rc == 0:
+                return
+        except Exception:
+            pass
+        finally:
+            try:
+                os.remove(xml_path)
+            except Exception:
+                pass
+        # Graceful fallback if Task Scheduler refused in an unprivileged test sandbox
+        try:
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, RUN_REG_VALUE, 0, winreg.REG_SZ, f'"{exe_path}" --autostart')
+        except Exception:
+            pass
+    else:
+        try:
+            _hidden_run(["schtasks.exe", "/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"], timeout_sec=10)
+        except Exception:
+            pass
 
 
 def is_admin() -> bool:
@@ -445,7 +549,7 @@ class OpenMixerInstallerApp:
         self.chk_ports.pack(fill=tk.X, pady=2)
 
         self.chk_autostart = tk.Checkbutton(
-            opts, text="Indítás automatikusan a Windows bekapcsolásakor",
+            opts, text="Gyors automatikus indítás a Windows bekapcsolásakor (azonnali)",
             variable=self.autostart_var, **cb_kw
         )
         self.chk_autostart.pack(fill=tk.X, pady=2)
@@ -812,6 +916,7 @@ class OpenMixerInstallerApp:
                     "echo OpenMixer Potato eltavolitasa...\n"
                     "taskkill /F /IM OpenMixer.exe >nul 2>&1\n"
                     'schtasks /Delete /TN "OpenMixerPortSync" /F >nul 2>&1\n'
+                    f'schtasks /Delete /TN "{AUTOSTART_TASK_NAME}" /F >nul 2>&1\n'
                     f'if exist "{drv_svc_exe}" "{drv_svc_exe}" --uninstall-service >nul 2>&1\n'
                     "sc stop OpenMixerAudio >nul 2>&1\n"
                     "sc delete OpenMixerAudio >nul 2>&1\n"

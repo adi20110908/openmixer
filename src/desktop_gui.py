@@ -213,9 +213,9 @@ class DesktopMixerApp:
         self._app_poll_thread.start()
         self._tick_after_id = self.root.after(28, self._ui_tick_loop)
         om_now = sum(1 for v in detect_openmixer_ports(self.engine.devices_cache).values() if v is not None)
+        self._rescan_attempts = 0
         if om_now < 6 or "--autostart" in sys.argv:
-            for delay_ms in (5000, 12000, 22000, 35000):
-                self.root.after(delay_ms, self._autostart_port_rescan)
+            self.root.after(3000, self._autostart_port_rescan)
 
     def _s(self, val: float) -> int:
         return w_scale(val, self.ui_scale)
@@ -1921,7 +1921,11 @@ class DesktopMixerApp:
             return
         om_active = sum(1 for v in detect_openmixer_ports(self.engine.devices_cache).values() if v is not None)
         if om_active < 6:
+            self._rescan_attempts += 1
             self._restart_engine()
+            om_after = sum(1 for v in detect_openmixer_ports(self.engine.devices_cache).values() if v is not None)
+            if om_after < 6 and self._rescan_attempts < 45 and self.running:
+                self.root.after(4000, self._autostart_port_rescan)
         else:
             self._refresh_all_labels()
 

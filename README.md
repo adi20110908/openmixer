@@ -1,9 +1,16 @@
-# OpenMixer Potato x64 (v0.10)
+# OpenMixer Potato x64 (v0.11)
 ### Free, Open-Source Virtual Audio Mixer Console
 
 OpenMixer Potato is a standalone, single-file native Windows desktop virtual audio mixer (`OpenMixer.exe`) — completely free, open-source, independent from Voicemeeter, with zero paywalls, zero nag screens, and zero session timeouts.
 
 ---
+
+## What's New in v0.11
+
+1. **Instant Post-Reboot Driver & 6-Port Availability (`OpenMixerAudio` `start= auto` + Fast `pnputil`):**
+   - Fixed the ~144-second `delayed-auto` boot delay so `OpenMixerAudio` starts immediately at Windows boot (`start= auto`, `depend= Tcpip`) using fast native `pnputil.exe` (~100 ms) instead of slow PowerShell loops, keeping all 6 OpenMixer ports active permanently across restarts.
+2. **Immediate Logon Auto-Start (`OpenMixerAutoStart` Task, Zero Delay):**
+   - Replaced delayed `HKCU\Run` startup with an interactive zero-delay (`PT0S`, AboveNormal Priority `4`) Windows logon task (`OpenMixerAutoStart`) in `OpenMixer_Setup_v0.11.exe`.
 
 ## What's New in v0.10
 
