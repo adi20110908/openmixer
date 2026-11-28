@@ -20,6 +20,7 @@ using System.ServiceProcess;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using Microsoft.Win32;
 
 namespace OpenMixerAudio
 {
@@ -1110,6 +1111,66 @@ namespace OpenMixerAudio
             return Regex.IsMatch(o, @"(?m)^Port\s+\d+\s*:");
         }
 
+        public static int DisableExclusiveModeOnOpenMixerEndpoints()
+        {
+            int updated = 0;
+            string[] flows = new[]
+            {
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture"
+            };
+            const string FriendlyKey = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6";
+            const string ExclAllowKey = "{b3f8fa53-0004-438e-9003-51a46e139bfc},3";
+            const string ExclPrioKey = "{b3f8fa53-0004-438e-9003-51a46e139bfc},4";
+
+            foreach (string flowPath in flows)
+            {
+                try
+                {
+                    using (RegistryKey flowKey = Registry.LocalMachine.OpenSubKey(flowPath, false))
+                    {
+                        if (flowKey == null) continue;
+                        string[] subNames = flowKey.GetSubKeyNames();
+                        foreach (string sub in subNames)
+                        {
+                            try
+                            {
+                                using (RegistryKey epKey = flowKey.OpenSubKey(sub, false))
+                                {
+                                    if (epKey == null) continue;
+                                    using (RegistryKey propKey = epKey.OpenSubKey("Properties", true))
+                                    {
+                                        if (propKey == null) continue;
+                                        object friendlyObj = propKey.GetValue(FriendlyKey, "");
+                                        string friendly = (friendlyObj != null) ? friendlyObj.ToString() : "";
+                                        if (friendly.IndexOf("OpenMixer", StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                                        object v3 = propKey.GetValue(ExclAllowKey, null);
+                                        object v4 = propKey.GetValue(ExclPrioKey, null);
+                                        bool need3 = (v3 == null) || (!(v3 is int)) || ((int)v3 != 0);
+                                        bool need4 = (v4 == null) || (!(v4 is int)) || ((int)v4 != 0);
+                                        if (need3 || need4)
+                                        {
+                                            if (need3) propKey.SetValue(ExclAllowKey, 0, RegistryValueKind.DWord);
+                                            if (need4) propKey.SetValue(ExclPrioKey, 0, RegistryValueKind.DWord);
+                                            updated++;
+                                        }
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
+            if (updated > 0)
+            {
+                Logger.Info(string.Format("Disabled Exclusive Mode on {0} OpenMixer audio endpoint(s).", updated));
+            }
+            return updated;
+        }
+
         public static void HealAllPortsPaced(CableSpec[] cables, Func<bool> shouldContinue, string receiveMode)
         {
             if (!File.Exists(UsbipExe))
@@ -1135,16 +1196,27 @@ namespace OpenMixerAudio
             }
 
             var currentOk = GetOkPids();
-            if (currentOk.Count == cables.Length && !HasWedgedRootHubDevices())
+            bool anyImported = HasAnyImportedUsbipPorts();
+            if (currentOk.Count == cables.Length && anyImported && !HasWedgedRootHubDevices())
             {
+                DisableExclusiveModeOnOpenMixerEndpoints();
                 Logger.Info("All 6/6 OpenMixer unidirectional ports already healthy.");
                 return;
             }
 
-            if (HasAnyImportedUsbipPorts())
+            if (anyImported)
             {
                 RunCmd(UsbipExe, "detach -a", out o, 8000);
-                Thread.Sleep(800);
+                Thread.Sleep(1200);
+            }
+
+            var leftoverPids = GetOkPids();
+            if (leftoverPids.Count > 0)
+            {
+                Logger.Info("Detected " + leftoverPids.Count + " zombie OpenMixer PDO(s) still present after detach -> restarting ROOT\\USB\\0001...");
+                RunCmd("pnputil.exe", "/restart-device \"ROOT\\USB\\0001\"", out o, 15000);
+                Logger.Info("pnputil /restart-device ROOT\\USB\\0001: " + o.Replace("\r", " ").Replace("\n", " "));
+                Thread.Sleep(2500);
             }
 
             foreach (var c in cables)
@@ -1162,6 +1234,7 @@ namespace OpenMixerAudio
                         var okNow = GetOkPids();
                         if (okNow.Contains(pidTag))
                         {
+                            Thread.Sleep(350);
                             ok = true;
                             break;
                         }
@@ -1178,8 +1251,10 @@ namespace OpenMixerAudio
                     }
                 }
                 Logger.Info(string.Format("Paced attach {0} ({1}): OK={2}", c.BusId, c.Name, ok));
-                Thread.Sleep(150);
+                Thread.Sleep(250);
             }
+            Thread.Sleep(400);
+            DisableExclusiveModeOnOpenMixerEndpoints();
         }
 
         private static string FindPortForBus(string usbipPortOutput, string busId)

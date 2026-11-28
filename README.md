@@ -1,9 +1,14 @@
-# OpenMixer Potato x64 (v0.12)
+# OpenMixer Potato x64 (v0.13)
 ### Free, Open-Source Virtual Audio Mixer Console
 
 OpenMixer Potato is a standalone, single-file native Windows desktop virtual audio mixer (`OpenMixer.exe`) — completely free, open-source, independent from Voicemeeter, with zero paywalls, zero nag screens, and zero session timeouts.
 
 ---
+
+## What's New in v0.13
+
+1. **Fixed Locked App Volume / `AUDCLNT_E_DEVICE_IN_USE` & Zombie USB/IP PDOs:**
+   - Automatically detects and flushes zombie USB/IP PDOs on `ROOT\USB\0001` after `usbip detach -a`, disables Windows **Exclusive Mode** on all 6 OpenMixer virtual audio endpoints in `OpenMixerAudioService.exe`, prevents `msft_topo` topology attachment races with cleaner attach/detach settle delays, refreshes `Audiosrv` cleanly on service upgrades (`OpenMixer_Setup_v0.13.exe`), and prevents accidental volume drags when clicking app titles in `MiniAppRow`.
 
 ## What's New in v0.12
 

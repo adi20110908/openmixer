@@ -509,6 +509,8 @@ class MiniAppRow(tk.Canvas):
             self._redraw()
             self.on_mute(self.muted)
         else:
+            if event.y < 11 * self.scale:
+                return
             self._dragging = True
             self._update_vol_from_x(event.x)
 

@@ -1,5 +1,14 @@
 # OpenMixer Potato — Changelog
 
+## v0.13 (2026-11-28)
+- **Fixed CS2 / Game Volume Locked at `1` (`AUDCLNT_E_DEVICE_IN_USE`), Zombie USB/IP PDOs & Topology Race:**
+  - Added zombie USB/IP PDO detection in `AttachManager.HealAllPortsPaced()` (`driver_src/OpenMixerAudioService.cs`): whenever any `VID_FFFF&PID_D001..D006` PDO survives `usbip detach -a` (such as a wedged cold-boot `\Device\USBPDO-8` that rejects shared streams with `0x8889000A`), `OpenMixerAudioService` automatically resets `ROOT\USB\0001` before re-attaching.
+  - `OpenMixerAudioService` now automatically disables Windows **Exclusive Mode** (`{b3f8fa53-0004-438e-9003-51a46e139bfc},3 = 0`, `,4 = 0`) on all OpenMixer Render/Capture MMDevice endpoints during startup and port healing so no game or background utility can exclusively lock a shared virtual mixer cable.
+  - Increased post-detach release delay (`1200 ms`), post-attach topology settle delay (`350 ms`), and inter-cable pacing (`250 ms`) in `HealAllPortsPaced` so `usbaudio2.sys` + `AudioEndpointBuilder` cleanly bind `msft_topo` every time (preventing fallback to software-only volume or `AUDCLNT_E_DEVICE_IN_USE`).
+  - Updated `installer/setup_app.py` (`_restart_audiosrv_cleanly`) to refresh `Audiosrv` / `audiodg.exe` after upgrading `OpenMixerAudioService` before attaching the 6 cables so stale KS pin locks never carry over across service updates.
+- **Accidental MiniAppRow Title-Click Guard (`src/widgets.py`):**
+  - Clicking the top app-title / dot strip in `MiniAppRow` no longer drags that application's Windows per-app session volume down unintentionally.
+
 ## v0.12 (2026-11-28)
 - **Fixed Cold-Boot 1/6 Ports & False "Restart PC" Lock (`src/virtual_ports.py`, `src/desktop_gui.py`, `driver_src/OpenMixerAudioService.cs`):**
   - Replaced slow `powershell.exe` queries in `check_pnp_6_ports()` and `check_usbip_reboot_needed()` (which timed out on startup and returned `0/6` even when all 6 OpenMixer ports were active!) with instant native `pnputil.exe` (~110 ms) and `sc.exe` (~30 ms) inspection.

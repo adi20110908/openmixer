@@ -738,6 +738,21 @@ class OpenMixerInstallerApp:
         out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
         return res.returncode, out
 
+    def _restart_audiosrv_cleanly(self):
+        """Restarts Windows Audio (Audiosrv) so audiodg.exe drops any stale KS pin locks before OpenMixer ports attach."""
+        try:
+            rc, _ = self._run_hidden(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "Restart-Service Audiosrv -Force"],
+                timeout_sec=25,
+            )
+            if rc != 0:
+                self._run_hidden(["sc.exe", "stop", "Audiosrv"], timeout_sec=12)
+                time.sleep(1.5)
+                self._run_hidden(["sc.exe", "start", "Audiosrv"], timeout_sec=12)
+            time.sleep(1.5)
+        except Exception:
+            pass
+
     def _install_drivers_and_ports(self, target_dir: str, dst_exe: str):
         """
         Strict WHQL driver repair + native unidirectional OpenMixerAudioService +
@@ -822,9 +837,10 @@ class OpenMixerInstallerApp:
             self.port_verify_summary = ""
             return
 
-        # Filter driver IS running! Clear any wedged VID_0000 Code-43 hub state, start OpenMixerAudio, and verify!
-        self._ui_update(0.66, "USB/IP hub ellenőrzése és Code-43 tisztítása…", CYAN)
+        # Filter driver IS running! Clear any wedged VID_0000 Code-43 hub state, refresh Audiosrv locks, start OpenMixerAudio, and verify!
+        self._ui_update(0.66, "USB/IP hub és Windows hangszolgáltatás frissítése…", CYAN)
         reset_usbip_root_hub_if_broken()
+        self._restart_audiosrv_cleanly()
 
         self._ui_update(0.70, "OpenMixerAudio indítása és a 6 egyirányú port csatlakoztatása…", MINT)
         self._run_hidden(["sc.exe", "start", "OpenMixerAudio"], timeout_sec=15)
