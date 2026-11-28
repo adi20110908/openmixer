@@ -28,6 +28,36 @@ from audio_engine import AudioEngine
 from desktop_gui import DesktopMixerApp
 
 
+def _cleanup_duplicate_instances():
+    """Terminates any older stale/previous OpenMixer.exe instance on launch (preserving PyInstaller parent)."""
+    try:
+        import time
+        import psutil
+        my_pid = os.getpid()
+        my_ppid = os.getppid()
+        exe_base = os.path.basename(os.path.abspath(sys.executable)).lower() if getattr(sys, "frozen", False) else "openmixer.exe"
+        victims = []
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                pid = int(proc.info["pid"])
+                if pid in (my_pid, my_ppid):
+                    continue
+                pname = (proc.info.get("name") or "").lower()
+                if pname == exe_base or pname == "openmixer.exe":
+                    victims.append(proc)
+            except Exception:
+                continue
+        for proc in victims:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        if victims:
+            time.sleep(0.35)
+    except Exception:
+        pass
+
+
 def main():
     if "--verify-ports" in sys.argv:
         from port_verifier import write_verify_report
@@ -37,6 +67,7 @@ def main():
         code = write_verify_report(out_path, run_audio_test=run_audio)
         sys.exit(code)
 
+    _cleanup_duplicate_instances()
     app_dir = get_app_dir()
     config_file = os.path.join(app_dir, "openmixer_config.json")
 

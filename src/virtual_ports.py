@@ -96,11 +96,17 @@ def find_audio_service_exe(app_dir: str) -> Optional[str]:
 
 def check_usbip_reboot_needed() -> Tuple[bool, str]:
     """
-    Detects whether Windows requires a reboot before usbip-win2 virtual USB Audio 2.0
-    cables can attach and stream cleanly:
-      1) Any USB Root Hub (USB\\ROOT_HUB30) has DN_NEED_RESTART (bit 0x100).
-      2) usbip2_filter kernel service exists, is STOPPED, and has WIN32_EXIT_CODE 31 (0x1f).
+    Detects whether Windows genuinely requires a reboot for usbip2_filter:
+    If usbip2_filter is ALREADY RUNNING in kernel memory, no reboot is needed!
     """
+    rc_sc, out_sc = _run_silent(["sc.exe", "query", "usbip2_filter"], timeout_sec=4)
+    if rc_sc == 0 and "RUNNING" in out_sc.upper():
+        return False, ""
+
+    if rc_sc == 0 and "STOPPED" in out_sc.upper():
+        if "0x1f" in out_sc.lower() or ": 31 " in out_sc or ": 31\r" in out_sc or ": 31\n" in out_sc:
+            return True, "usbip2_filter kernel driver újraindításra vár"
+
     ps_cmd = (
         "$hubs = Get-PnpDevice -ErrorAction SilentlyContinue | "
         "Where-Object { $_.InstanceId -match 'ROOT_HUB30' }; "
@@ -112,11 +118,6 @@ def check_usbip_reboot_needed() -> Tuple[bool, str]:
     _, out_ps = _run_silent(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd], timeout_sec=7)
     if "NEED_RESTART" in out_ps:
         return True, "USB 3.0 Root Hub újraindításra vár (usbip2_filter)"
-
-    rc_sc, out_sc = _run_silent(["sc.exe", "query", "usbip2_filter"], timeout_sec=4)
-    if rc_sc == 0 and "STOPPED" in out_sc.upper():
-        if "0x1f" in out_sc.lower() or ": 31 " in out_sc or ": 31\r" in out_sc or ": 31\n" in out_sc:
-            return True, "usbip2_filter kernel driver újraindításra vár"
 
     return False, ""
 
@@ -182,44 +183,33 @@ stop_vcables_and_detach = stop_all_virtual_audio_services
 
 def check_pnp_6_ports() -> Tuple[int, List[str], bool]:
     """
-    Inspects Windows PnP tree for:
-      - Valid MEDIA devices VID_FFFF&PID_D001..D006 with Status == 'OK' and ProblemCode == 0
-      - Broken USB\\VID_0000&PID_0000 or ProblemCode != 0 children under ROOT\\USB\\0001
+    Fast native pnputil.exe (~110 ms) inspection of Windows PnP tree for:
+      - Valid MEDIA devices VID_FFFF&PID_D001..D006 without Problem Code
+      - Broken VID_0000 / ProblemCode != 0 USB/IP devices
     Returns (ok_count, ok_pids_list, has_code43).
     """
-    ps_cmd = (
-        "$okPids = @(); $code43 = $false; "
-        "$devs = Get-PnpDevice -Class MEDIA -PresentOnly -ErrorAction SilentlyContinue | "
-        "Where-Object { $_.InstanceId -match 'VID_FFFF&PID_D00([1-6])' }; "
-        "foreach ($d in $devs) { "
-        "$pr = (Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_ProblemCode -ErrorAction SilentlyContinue).Data; "
-        "if ($d.Status -eq 'OK' -and ($pr -eq $null -or $pr -eq 0)) { "
-        "if ($d.InstanceId -match 'PID_(D00[1-6])') { $okPids += $matches[1] } "
-        "} else { $code43 = $true } "
-        "}; "
-        "$hub = (Get-PnpDeviceProperty -InstanceId 'ROOT\\USB\\0001' -KeyName DEVPKEY_Device_Children -ErrorAction SilentlyContinue).Data; "
-        "foreach ($rh in $hub) { "
-        "$kids = (Get-PnpDeviceProperty -InstanceId $rh -KeyName DEVPKEY_Device_Children -ErrorAction SilentlyContinue).Data; "
-        "foreach ($k in $kids) { "
-        "$kd = Get-PnpDevice -InstanceId $k -ErrorAction SilentlyContinue; "
-        "$kp = (Get-PnpDeviceProperty -InstanceId $k -KeyName DEVPKEY_Device_ProblemCode -ErrorAction SilentlyContinue).Data; "
-        "if ($k -match 'VID_0000' -or ($kp -ne $null -and $kp -ne 0) -or ($kd -and $kd.Status -ne 'OK')) { $code43 = $true } "
-        "} "
-        "}; "
-        "$uniq = @($okPids | Select-Object -Unique | Sort-Object); "
-        "Write-Output ('OK=' + ($uniq -join ',')); "
-        "Write-Output ('C43=' + $code43)"
-    )
-    _, out = _run_silent(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd], timeout_sec=8)
-    ok_pids: List[str] = []
+    rc_m, out_m = _run_silent(["pnputil.exe", "/enum-devices", "/connected", "/class", "MEDIA"], timeout_sec=8)
+    ok_pids_set = set()
     has_c43 = False
-    for line in out.splitlines():
-        line = line.strip()
-        if line.startswith("OK="):
-            raw = line[3:].strip()
-            ok_pids = [x for x in raw.split(",") if x]
-        elif line.startswith("C43="):
-            has_c43 = (line[4:].strip().lower() == "true")
+
+    if rc_m == 0 and out_m:
+        for blk in re.split(r"\r?\n\s*\r?\n", out_m):
+            m = re.search(r"VID_FFFF&PID_(D00[1-6])\b", blk, re.IGNORECASE)
+            if not m:
+                continue
+            pid = m.group(1).upper()
+            if "problem code:" in blk.lower() or re.search(r"Status:\s*(Problem|Disconnected|Stopped)", blk, re.IGNORECASE):
+                has_c43 = True
+            else:
+                ok_pids_set.add(pid)
+
+    rc_p, out_p = _run_silent(["pnputil.exe", "/enum-devices", "/connected", "/problem"], timeout_sec=8)
+    if rc_p == 0 and out_p:
+        up = out_p.upper()
+        if "VID_0000" in up or "VID_FFFF&PID_D00" in up or r"ROOT\USB\0001" in up:
+            has_c43 = True
+
+    ok_pids = sorted(ok_pids_set)
     return len(ok_pids), ok_pids, has_c43
 
 

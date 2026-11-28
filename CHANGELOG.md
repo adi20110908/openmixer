@@ -1,5 +1,13 @@
 # OpenMixer Potato — Changelog
 
+## v0.12 (2026-11-28)
+- **Fixed Cold-Boot 1/6 Ports & False "Restart PC" Lock (`src/virtual_ports.py`, `src/desktop_gui.py`, `driver_src/OpenMixerAudioService.cs`):**
+  - Replaced slow `powershell.exe` queries in `check_pnp_6_ports()` and `check_usbip_reboot_needed()` (which timed out on startup and returned `0/6` even when all 6 OpenMixer ports were active!) with instant native `pnputil.exe` (~110 ms) and `sc.exe` (~30 ms) inspection.
+  - Eliminated false-positive `need_reboot` lockups whenever `usbip2_filter` is already `RUNNING`, and replaced the one-shot `--autostart` rescan in `src/desktop_gui.py` with a continuous lightweight background port watchdog that automatically recovers `1/6 → 6/6` on both autostart and manual launches.
+  - Made `OpenMixerAudioService` wait briefly for `Audiosrv` readiness on cold boots, increased per-cable PnP settle timeout from `5.5 s` to `9.0 s`, and shortened incomplete-port watchdog intervals from `15 s` to `5 s`.
+- **Clean Single-Instance Manual Start (`main.py`):**
+  - Automatically closes any stale/previous `OpenMixer.exe` instance when launching manually so duplicate instances never fight over UDP port `32410` or WASAPI endpoints.
+
 ## v0.11 (2026-11-27)
 - **Fixed Post-Reboot Missing Drivers (`OpenMixerAudio` Service Delayed-Boot Bug):**
   - Switched `OpenMixerAudio` Windows Service from `start= delayed-auto` (which Windows delayed ~144 seconds after boot, leaving 0/6 ports active for > 2 minutes after restart!) to immediate `start= auto` with `depend= Tcpip` and `OnShutdown` handling (`driver_src/OpenMixerAudioService.cs`).

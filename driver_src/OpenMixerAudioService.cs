@@ -1051,6 +1051,23 @@ namespace OpenMixerAudio
             return rc == 0 && o.IndexOf("RUNNING", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
+        public static bool IsAudiosrvRunning()
+        {
+            string o;
+            int rc = RunCmd("sc.exe", "query Audiosrv", out o, 5000);
+            return rc == 0 && o.IndexOf("RUNNING", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static void WaitForBootReadiness(Func<bool> shouldContinue)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 12000 && shouldContinue())
+            {
+                if (IsFilterRunning() && IsAudiosrvRunning()) break;
+                Thread.Sleep(400);
+            }
+        }
+
         public static bool HasWedgedRootHubDevices()
         {
             string o;
@@ -1140,7 +1157,7 @@ namespace OpenMixerAudio
                     string modeFlag = (receiveMode == "low-latency") ? " --receive-mode low-latency" : " --receive-mode zero-copy";
                     RunCmd(UsbipExe, string.Format("--tcp-port 3240 attach -r 127.0.0.1 -b {0}{1}", c.BusId, modeFlag), out o, 10000);
                     Stopwatch waitSw = Stopwatch.StartNew();
-                    while (waitSw.ElapsedMilliseconds < 5500 && shouldContinue())
+                    while (waitSw.ElapsedMilliseconds < 9000 && shouldContinue())
                     {
                         var okNow = GetOkPids();
                         if (okNow.Contains(pidTag))
@@ -1219,13 +1236,22 @@ namespace OpenMixerAudio
             {
                 _attachWatchdog = new Thread(() =>
                 {
-                    Thread.Sleep(400);
+                    AttachManager.WaitForBootReadiness(() => _running);
+                    if (!_running) return;
                     AttachManager.HealAllPortsPaced(Cables, () => _running, ReceiveMode);
-                    int cycles = 0;
                     while (_running)
                     {
-                        int sleepMs = (cycles < 8) ? 15000 : 60000;
-                        cycles++;
+                        bool needFastHeal = false;
+                        try
+                        {
+                            if (AttachManager.IsFilterRunning())
+                            {
+                                var okPre = AttachManager.GetOkPids();
+                                needFastHeal = (okPre.Count < Cables.Length || AttachManager.HasWedgedRootHubDevices());
+                            }
+                        }
+                        catch { }
+                        int sleepMs = needFastHeal ? 5000 : 60000;
                         for (int s = 0; s < sleepMs / 500 && _running; s++) Thread.Sleep(500);
                         if (!_running) break;
                         try

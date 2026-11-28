@@ -30,6 +30,7 @@ from sys_monitor import SystemMonitor
 from virtual_ports import (
     VIRTUAL_STRIP_PORT_NAMES,
     VIRTUAL_BUS_PORT_NAMES,
+    check_pnp_6_ports,
     detect_openmixer_ports,
     get_usbip_driver_health,
 )
@@ -212,10 +213,10 @@ class DesktopMixerApp:
         self._app_poll_thread = threading.Thread(target=self._poll_windows_apps_loop, daemon=True)
         self._app_poll_thread.start()
         self._tick_after_id = self.root.after(28, self._ui_tick_loop)
-        om_now = sum(1 for v in detect_openmixer_ports(self.engine.devices_cache).values() if v is not None)
-        self._rescan_attempts = 0
-        if om_now < 6 or "--autostart" in sys.argv:
-            self.root.after(3000, self._autostart_port_rescan)
+        self._om_active_count = sum(1 for v in detect_openmixer_ports(self.engine.devices_cache).values() if v is not None)
+        self._port_rescan_pending = False
+        self._port_watch_thread = threading.Thread(target=self._port_watchdog_loop, name="OpenMixer-PortWatch", daemon=True)
+        self._port_watch_thread.start()
 
     def _s(self, val: float) -> int:
         return w_scale(val, self.ui_scale)
@@ -399,8 +400,9 @@ class DesktopMixerApp:
     def _refresh_reboot_flag(self):
         try:
             health = get_usbip_driver_health()
-            self._cached_driver_healthy = bool(health.get("healthy", False)) and bool(health.get("filter_running", False))
-            self._cached_need_reboot = bool(health.get("need_reboot", False))
+            filter_run = bool(health.get("filter_running", False))
+            self._cached_driver_healthy = bool(health.get("healthy", False)) and filter_run
+            self._cached_need_reboot = False if filter_run else bool(health.get("need_reboot", False))
         except Exception:
             self._cached_driver_healthy = True
             self._cached_need_reboot = False
@@ -1219,6 +1221,7 @@ class DesktopMixerApp:
             font=("Segoe UI", self._f(7)), fg=VM_TEXT_DIM, bg="#1d2732"
         )
         self.lbl_status_r.pack(side=tk.RIGHT)
+        self.lbl_status_r.bind("<Button-1>", self._on_status_click)
 
     # =====================================================================
     # LIVE WINDOWS PER-APP MIXER
@@ -1791,28 +1794,29 @@ class DesktopMixerApp:
                 first_err = f"Bus {b.code}: {msg}"
 
         in_ok, out_ok, errs = self.engine.get_active_counts()
+        self._om_active_count = om_active
         self.lbl_status_l.config(
             text=f"  ● OpenMixer {APP_VERSION_TAG}  |  Inputs: {in_ok}/8  |  Outputs: {out_ok}/8  |  OpenMixer Ports: {om_active}/6  |  48 kHz"
         )
         if errs > 0:
-            self.lbl_status_r.config(text=f"⚠ {first_err}  ", fg=VM_AMBER)
+            self.lbl_status_r.config(text=f"⚠ {first_err}  ", fg=VM_AMBER, cursor="hand2")
         elif om_active < 6:
             if not self._cached_driver_healthy:
                 self.lbl_status_r.config(
                     text=f"⚠ Hiányzó/inaktív hangillesztő (usbip2_filter) · Futtasd az OpenMixer_Setup_{APP_VERSION_TAG}.exe-t  ",
-                    fg=VM_CORAL,
+                    fg=VM_CORAL, cursor="hand2",
                 )
             elif self._cached_need_reboot:
-                self.lbl_status_r.config(text="⟳ Indítsd újra a gépet a 6 OpenMixer hangport aktiválásához  ", fg=VM_AMBER)
+                self.lbl_status_r.config(text="⟳ Indítsd újra a gépet a 6 OpenMixer hangport aktiválásához  ", fg=VM_AMBER, cursor="hand2")
             else:
                 self.lbl_status_r.config(
-                    text=f"OpenMixer portok: {om_active}/6 · Javításhoz futtasd az OpenMixer_Setup_{APP_VERSION_TAG}.exe-t  ",
-                    fg=VM_CYAN
+                    text=f"OpenMixer portok: {om_active}/6 · Újraszkenneléshez kattints ide  ",
+                    fg=VM_CYAN, cursor="hand2",
                 )
         else:
             self.lbl_status_r.config(
                 text="✓ Mind a 6 OpenMixer hangport aktív (48 kHz WASAPI)  ·  Live Media Deck kész  ",
-                fg=VM_MINT
+                fg=VM_MINT, cursor="",
             )
 
     def _ui_tick_loop(self):
@@ -1912,22 +1916,41 @@ class DesktopMixerApp:
         menu.add_command(label="Hide System Monitor  (Re-enable in Menu)", command=self._toggle_sys_monitor)
         menu.tk_popup(event.x_root, event.y_root)
 
-    def _autostart_port_rescan(self):
+    def _on_status_click(self, _event=None):
+        _, _, errs = self.engine.get_active_counts()
+        if self._om_active_count < 6 or errs > 0:
+            self._restart_engine()
+
+    def _port_watchdog_loop(self):
+        """Continuously watches PnP & USB/IP bridge ports so late cold-boot or manual launches recover 6/6 automatically."""
+        while self.running:
+            sleep_sec = 3.0 if self._om_active_count < 6 else 12.0
+            for _ in range(int(sleep_sec * 2)):
+                if not self.running:
+                    return
+                time.sleep(0.5)
+            if not self.running:
+                return
+            try:
+                ok_n, _, _ = check_pnp_6_ports()
+                bridge_n = bin(int(self.engine.bridge.attached_mask) & 0x3F).count("1")
+                cur_n = self._om_active_count
+                should_rescan = (ok_n != cur_n) or (cur_n < 6 and bridge_n > cur_n)
+                if should_rescan and not self._port_rescan_pending and self.running:
+                    self._port_rescan_pending = True
+                    self.root.after(0, self._on_watchdog_rescan)
+                elif cur_n < 6 and self._cached_need_reboot and self.running:
+                    self._refresh_reboot_flag()
+                    if not self._cached_need_reboot and self.running:
+                        self.root.after(0, self._refresh_all_labels)
+            except Exception:
+                pass
+
+    def _on_watchdog_rescan(self):
+        self._port_rescan_pending = False
         if not self.running:
             return
-        self._refresh_reboot_flag()
-        if self._cached_need_reboot:
-            self._refresh_all_labels()
-            return
-        om_active = sum(1 for v in detect_openmixer_ports(self.engine.devices_cache).values() if v is not None)
-        if om_active < 6:
-            self._rescan_attempts += 1
-            self._restart_engine()
-            om_after = sum(1 for v in detect_openmixer_ports(self.engine.devices_cache).values() if v is not None)
-            if om_after < 6 and self._rescan_attempts < 45 and self.running:
-                self.root.after(4000, self._autostart_port_rescan)
-        else:
-            self._refresh_all_labels()
+        self._restart_engine()
 
     def _restart_engine(self):
         self.engine.restart()
