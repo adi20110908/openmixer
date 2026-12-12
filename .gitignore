@@ -7,6 +7,11 @@ __pycache__/
 *.py[cod]
 *.exe
 !assets/openmixer.ico
+*.deb
+*.rpm
+*.AppImage
+linux/build/
+linux/dist/
 
 # Local User Config & Logs
 openmixer_config.json

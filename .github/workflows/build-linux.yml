@@ -1,0 +1,84 @@
+name: Build Linux Packages (.deb, .rpm, .AppImage)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'linux/**'
+      - 'VERSION'
+      - '.github/workflows/build-linux.yml'
+  workflow_dispatch:
+
+jobs:
+  build-linux:
+    name: Build & Verify .deb, .rpm, .AppImage (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build & runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 python3-tk python3-numpy python3-psutil python3-venv python3-pip \
+            pulseaudio-utils libpulse0 rpm dpkg-dev desktop-file-utils \
+            squashfs-tools xvfb curl ca-certificates binutils
+
+      - name: Run OpenMixer Linux unit + headless GUI test suite
+        run: |
+          xvfb-run -a python3 linux/tests/test_linux_suite.py
+          python3 linux/main.py --self-test
+
+      - name: Build & verify .deb package (Ubuntu / Debian)
+        run: |
+          bash linux/packaging/build_deb.sh
+          DEB_FILE=$(ls linux/dist/openmixer-potato_*.deb | head -n 1)
+          dpkg-deb --info "$DEB_FILE"
+          dpkg-deb --contents "$DEB_FILE"
+          sudo apt-get install -y "$DEB_FILE"
+          openmixer-potato --self-test
+          desktop-file-validate /usr/share/applications/openmixer-potato.desktop
+
+      - name: Build & inspect .rpm package (Fedora / RHEL)
+        run: |
+          bash linux/packaging/build_rpm.sh
+          RPM_FILE=$(ls linux/dist/openmixer-potato-*.rpm | head -n 1)
+          rpm -qip "$RPM_FILE"
+          rpm -qlp "$RPM_FILE"
+
+      - name: Build & verify portable .AppImage
+        run: |
+          bash linux/packaging/build_appimage.sh
+          ls -lh linux/dist/
+
+      - name: Upload .deb, .rpm, and .AppImage artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openmixer-linux-packages
+          path: |
+            linux/dist/*.deb
+            linux/dist/*.rpm
+            linux/dist/*.AppImage
+          retention-days: 30
+          if-no-files-found: error
+
+  verify-fedora-rpm:
+    name: Verify .rpm install on Fedora 41
+    runs-on: ubuntu-latest
+    needs: build-linux
+    container:
+      image: fedora:41
+    steps:
+      - name: Download built Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          name: openmixer-linux-packages
+          path: linux_pkgs
+
+      - name: Install .rpm via dnf & run --self-test
+        run: |
+          ls -lh linux_pkgs
+          dnf install -y --setopt=install_weak_deps=False linux_pkgs/openmixer-potato-*.rpm
+          openmixer-potato --self-test
+          openmixer-potato --version

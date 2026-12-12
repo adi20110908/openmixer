@@ -5,6 +5,7 @@ WITHOUT ever printing, logging, or exposing the token, then creates/updates rele
 on `adi20110908/openmixer` and uploads `OpenMixer.exe` + `OpenMixer_Setup_v<APP_VERSION>.exe`.
 """
 
+import glob
 import json
 import os
 import re
@@ -97,6 +98,13 @@ def main() -> int:
     for a in assets:
         if not os.path.isfile(a):
             raise FileNotFoundError(f"Missing release asset: {a}")
+
+    # Include any built Linux release packages (.deb, .rpm, .AppImage) if present in linux/dist/
+    linux_dist = os.path.join(ROOT, "linux", "dist")
+    for pattern in ("*.deb", "*.rpm", "*.AppImage"):
+        for pkg in sorted(glob.glob(os.path.join(linux_dist, pattern))):
+            if os.path.isfile(pkg):
+                assets.append(pkg)
 
     release = None
     try:
