@@ -3,6 +3,7 @@ backups/
 build/
 dist/
 *.spec
+!linux/packaging/openmixer-potato.spec
 __pycache__/
 *.py[cod]
 *.exe
