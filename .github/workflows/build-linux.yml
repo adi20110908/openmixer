@@ -36,7 +36,7 @@ jobs:
           DEB_FILE=$(ls linux/dist/openmixer-potato_*.deb | head -n 1)
           dpkg-deb --info "$DEB_FILE"
           dpkg-deb --contents "$DEB_FILE"
-          sudo apt-get install -y "$DEB_FILE"
+          sudo apt-get install -y "./$DEB_FILE"
           openmixer-potato --self-test
           desktop-file-validate /usr/share/applications/openmixer-potato.desktop
 
@@ -79,6 +79,6 @@ jobs:
       - name: Install .rpm via dnf & run --self-test
         run: |
           ls -lh linux_pkgs
-          dnf install -y --setopt=install_weak_deps=False linux_pkgs/openmixer-potato-*.rpm
+          dnf install -y --setopt=install_weak_deps=False ./linux_pkgs/openmixer-potato-*.rpm
           openmixer-potato --self-test
           openmixer-potato --version
