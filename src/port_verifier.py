@@ -140,7 +140,7 @@ def _run_bidirectional_audio_tests(cables_res: Dict[str, Dict[str, Any]]) -> Dic
             "output_audio_ok": False,
             "audio_passthrough_ok": False,
             "audio_max_peak": 0.0,
-            "audio_error": "OpenMixerAudio UDP bridge (127.0.0.1:32410) unreachable",
+            "audio_error": "OpenMixerAudio Shared Memory bridge unreachable",
         }
 
     in_candidates = [c for c in OPENMIXER_VIRTUAL_CABLES if c["role"] == "strip" and cables_res[c["name"]]["render_ok"]]

@@ -4,6 +4,7 @@ Ported cleanly for X11/Wayland Linux (DejaVu Sans / Sans fonts + Linux Button-4/
 """
 
 import math
+import time
 import tkinter as tk
 from typing import Callable, Optional
 
@@ -701,6 +702,7 @@ class CassetteDeckWidget(tk.Frame):
         self.on_cycle_rec_bus = on_cycle_rec_bus
         self.on_toggle_mode = on_toggle_mode
         self._reel_angle = 0.0
+        self._last_reel_draw = 0.0
         self._showing_media = False
         self._last_render_sig = None
 
@@ -784,7 +786,11 @@ class CassetteDeckWidget(tk.Frame):
         )
         if not spinning and sig == self._last_render_sig:
             return
+        now_m = time.monotonic()
+        if spinning and sig == self._last_render_sig and (now_m - self._last_reel_draw) < 0.18:
+            return
         self._last_render_sig = sig
+        self._last_reel_draw = now_m
 
         self.cv.delete("all")
         w = int(self.cv["width"])

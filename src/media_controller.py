@@ -1,11 +1,10 @@
 """
-OpenMixer Potato - Native Windows SMTC Live Media Controller
+OpenMixer Potato v0.14 - Zero-Socket Native Windows SMTC Live Media Controller
 Integrates Spotify, YouTube (Opera/Chrome/Edge), VLC, Apple Music, etc.
-directly into the built-in Cassette Deck (track title, artist, live progress,
-play/pause, skip previous/next, stop) using native Windows WinRT SMTC APIs.
+directly into the built-in Cassette Deck using WinRT SMTC async callbacks
+with threading.Event (ZERO asyncio, ZERO loopback TCP socket pairs).
 """
 
-import asyncio
 import queue
 import threading
 import time
@@ -19,10 +18,43 @@ try:
         GlobalSystemMediaTransportControlsSessionManager as SMTCManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
     )
+    from winrt.windows.foundation import AsyncStatus
     HAS_WINRT_SMTC = True
 except Exception as _winrt_exc:
     HAS_WINRT_SMTC = False
     WINRT_IMPORT_ERROR = f"{type(_winrt_exc).__name__}: {_winrt_exc}"
+
+
+def _await_winrt(op, timeout: float = 2.0):
+    """Awaits a WinRT IAsyncOperation/IAsyncAction using its native completed callback (zero asyncio/sockets)."""
+    if op is None:
+        return None
+    ev = threading.Event()
+
+    def _on_done(_info, _status):
+        ev.set()
+
+    try:
+        op.completed = _on_done
+    except Exception:
+        # Fallback if operation already finished or completed property isn't writable
+        pass
+
+    try:
+        status = getattr(op, "status", None)
+        if status == AsyncStatus.STARTED:
+            if not ev.wait(timeout):
+                return None
+    except Exception:
+        if not ev.wait(timeout):
+            return None
+
+    try:
+        if getattr(op, "status", None) != AsyncStatus.COMPLETED:
+            return None
+        return op.get_results()
+    except Exception:
+        return None
 
 
 def _pretty_source_app(aumid: str) -> str:
@@ -47,7 +79,6 @@ def _pretty_source_app(aumid: str) -> str:
         return "Brave"
     if not aumid:
         return "Media"
-    # Extract clean short name from AUMID
     base = aumid.split("!")[-1].split(".")[0]
     return base[:14]
 
@@ -98,8 +129,6 @@ def compute_live_position(
 ) -> Tuple[float, float]:
     """
     Computes an accurate monotonic anchor (position_sec, anchor_monotonic) from SMTC timeline fields.
-    Windows SMTC reports `tl.position` as a static snapshot taken at `tl.last_updated_time` (UTC),
-    so polling every ~0.75s must advance from `tl.last_updated_time` rather than resetting to `tl.position`.
     """
     try:
         r = float(playback_rate) if playback_rate else 1.0
@@ -115,7 +144,6 @@ def compute_live_position(
             raw = min(raw, dur)
         return raw, now_mono
 
-    # Prefer anchoring via SMTC tl.last_updated_time (UTC)
     if last_updated_dt is not None and getattr(last_updated_dt, "year", 0) >= 2000:
         try:
             dt = last_updated_dt
@@ -131,8 +159,6 @@ def compute_live_position(
         except Exception:
             pass
 
-    # Fallback when a player omits tl.last_updated_time: preserve previous monotonic anchor
-    # while tl.position stays pinned on the same playing track.
     if prev_state is not None:
         prev_key, prev_raw, prev_playing, prev_pos, prev_mono = prev_state
         if prev_key == track_key and prev_playing and abs(raw - prev_raw) < 0.05:
@@ -145,17 +171,20 @@ def compute_live_position(
 
 class SystemMediaController:
     """
-    Thread-safe background WinRT SMTC watcher + remote command dispatcher.
-    Polls active Windows media playback smoothly (~1 Hz) and executes
-    play/pause/next/previous/stop commands immediately on demand.
+    Thread-safe zero-socket WinRT SMTC watcher + remote command dispatcher.
+    Uses Queue.get(timeout=...) + native WinRT completion callbacks (no asyncio event loop!).
     """
+
     def __init__(self):
         self._lock = threading.Lock()
         self._info = MediaInfo()
         self._prev_tl_state: Optional[tuple] = None
-        self._cmd_queue: "queue.Queue[str]" = queue.Queue()
+        self._cmd_queue: "queue.Queue[Optional[str]]" = queue.Queue()
         self._running = False
         self._thread: Optional[threading.Thread] = None
+        self._last_aumid: str = ""
+        self._last_props: Tuple[str, str, str] = ("", "", "")
+        self._last_props_ts: float = 0.0
 
     def start(self):
         if self._running or not HAS_WINRT_SMTC:
@@ -165,10 +194,19 @@ class SystemMediaController:
         self._thread.start()
 
     def stop(self):
+        if not self._running:
+            return
         self._running = False
+        try:
+            self._cmd_queue.put_nowait(None)
+        except Exception:
+            pass
         if self._thread:
             self._thread.join(timeout=1.0)
             self._thread = None
+        with self._lock:
+            self._info = MediaInfo(active=False)
+            self._prev_tl_state = None
 
     def get_info(self) -> MediaInfo:
         with self._lock:
@@ -187,53 +225,66 @@ class SystemMediaController:
 
     def send_command(self, cmd: str):
         """Queues a media command: 'play_pause', 'next', 'prev', 'stop'."""
-        if self._running and HAS_WINRT_SMTC:
+        if self._running and HAS_WINRT_SMTC and cmd:
             self._cmd_queue.put(cmd)
 
     def _thread_main(self):
+        mgr = None
         try:
-            asyncio.run(self._async_loop())
+            mgr = _await_winrt(SMTCManager.request_async(), timeout=3.0)
         except Exception:
-            pass
+            mgr = None
+        if mgr is None:
+            return
 
-    async def _async_loop(self):
-        mgr = await SMTCManager.request_async()
-        last_poll = 0.0
+        # Initial snapshot immediately on start
+        self._refresh_state(mgr, force_props=True)
 
         while self._running:
-            # 1. Process any queued transport commands with ultra-low latency
+            with self._lock:
+                is_playing = self._info.playing
+            poll_timeout = 1.0 if is_playing else 2.0
+
+            try:
+                cmd = self._cmd_queue.get(timeout=poll_timeout)
+            except queue.Empty:
+                cmd = ""
+
+            if not self._running or cmd is None:
+                break
+
             did_cmd = False
-            while True:
-                try:
-                    cmd = self._cmd_queue.get_nowait()
-                except queue.Empty:
-                    break
-                try:
-                    session = self._pick_best_session(mgr)
-                    if session is not None:
-                        if cmd == "play_pause":
-                            await session.try_toggle_play_pause_async()
-                        elif cmd == "next":
-                            await session.try_skip_next_async()
-                        elif cmd == "prev":
-                            await session.try_skip_previous_async()
-                        elif cmd == "stop":
-                            ok = await session.try_stop_async()
-                            if not ok:
-                                await session.try_pause_async()
-                        did_cmd = True
-                except Exception:
-                    pass
+            if cmd:
+                cmds = [cmd]
+                while True:
+                    try:
+                        extra = self._cmd_queue.get_nowait()
+                        if extra is None:
+                            return
+                        cmds.append(extra)
+                    except queue.Empty:
+                        break
+                for c in cmds:
+                    try:
+                        session = self._pick_best_session(mgr)
+                        if session is not None:
+                            if c == "play_pause":
+                                _await_winrt(session.try_toggle_play_pause_async(), timeout=1.5)
+                            elif c == "next":
+                                _await_winrt(session.try_skip_next_async(), timeout=1.5)
+                            elif c == "prev":
+                                _await_winrt(session.try_skip_previous_async(), timeout=1.5)
+                            elif c == "stop":
+                                ok = _await_winrt(session.try_stop_async(), timeout=1.5)
+                                if not ok:
+                                    _await_winrt(session.try_pause_async(), timeout=1.5)
+                            did_cmd = True
+                    except Exception:
+                        pass
 
-            now = time.monotonic()
-            if did_cmd or (now - last_poll >= 0.75):
-                last_poll = now
-                await self._refresh_state(mgr)
-
-            await asyncio.sleep(0.08)
+            self._refresh_state(mgr, force_props=did_cmd)
 
     def _pick_best_session(self, mgr):
-        """Prefers an actively playing session (e.g. Spotify), falling back to current session."""
         try:
             sessions = list(mgr.get_sessions())
         except Exception:
@@ -253,26 +304,37 @@ class SystemMediaController:
             pass
         return sessions[0] if sessions else None
 
-    async def _refresh_state(self, mgr):
+    def _refresh_state(self, mgr, force_props: bool = False):
         try:
             session = self._pick_best_session(mgr)
             if session is None:
+                self._last_aumid = ""
+                self._last_props = ("", "", "")
                 with self._lock:
                     self._info = MediaInfo(active=False)
                     self._prev_tl_state = None
                 return
 
-            props = await session.try_get_media_properties_async()
+            aumid = str(session.source_app_user_model_id or "")
+            src_app = _pretty_source_app(aumid)
             pb = session.get_playback_info()
             tl = session.get_timeline_properties()
-
-            title = (props.title or "").strip() if props else ""
-            artist = (props.artist or "").strip() if props else ""
-            album = (props.album_title or "").strip() if props else ""
-            src_app = _pretty_source_app(session.source_app_user_model_id)
             status = int(pb.playback_status) if pb else 0
             playing = (status == int(PlaybackStatus.PLAYING))
             paused = (status == int(PlaybackStatus.PAUSED))
+
+            now_mono = time.monotonic()
+            need_props = force_props or (aumid != self._last_aumid) or ((now_mono - self._last_props_ts) >= 2.0)
+            if need_props:
+                props = _await_winrt(session.try_get_media_properties_async(), timeout=1.5)
+                if props is not None:
+                    title = (props.title or "").strip()
+                    artist = (props.artist or "").strip()
+                    album = (props.album_title or "").strip()
+                    self._last_props = (title, artist, album)
+                self._last_aumid = aumid
+                self._last_props_ts = now_mono
+            title, artist, album = self._last_props
 
             rate = 1.0
             try:
@@ -303,7 +365,6 @@ class SystemMediaController:
             is_active = bool(title or artist) and (playing or paused)
             track_key = (src_app, title, artist, round(dur_sec, 1))
             now_utc_ts = time.time()
-            now_mono = time.monotonic()
 
             with self._lock:
                 prev_tl = self._prev_tl_state

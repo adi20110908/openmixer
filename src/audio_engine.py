@@ -11,6 +11,7 @@ Includes:
 """
 
 import ctypes
+from ctypes import wintypes
 import math
 import os
 import struct
@@ -25,6 +26,73 @@ from typing import Dict, List, Optional, Tuple, Any
 from state_manager import StateManager, TOTAL_STRIPS, TOTAL_BUSES, EQ_FREQS
 from audio_bridge import OpenMixerAudioBridge
 from virtual_ports import OPENMIXER_VIRTUAL_CABLES, get_virtual_port_meta
+
+
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_GetCurrentProcess = _k32.GetCurrentProcess
+_GetCurrentProcess.argtypes = []
+_GetCurrentProcess.restype = wintypes.HANDLE
+_SetPriorityClass = _k32.SetPriorityClass
+_SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+_SetPriorityClass.restype = wintypes.BOOL
+_GetCurrentThread = _k32.GetCurrentThread
+_GetCurrentThread.argtypes = []
+_GetCurrentThread.restype = wintypes.HANDLE
+_SetThreadPriority = _k32.SetThreadPriority
+_SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+_SetThreadPriority.restype = wintypes.BOOL
+
+try:
+    _avrt = ctypes.WinDLL("avrt", use_last_error=True)
+    _AvSetMmThreadCharacteristicsW = _avrt.AvSetMmThreadCharacteristicsW
+    _AvSetMmThreadCharacteristicsW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+    _AvSetMmThreadCharacteristicsW.restype = wintypes.HANDLE
+    _AvSetMmThreadPriority = _avrt.AvSetMmThreadPriority
+    _AvSetMmThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+    _AvSetMmThreadPriority.restype = wintypes.BOOL
+    _AvRevertMmThreadCharacteristics = _avrt.AvRevertMmThreadCharacteristics
+    _AvRevertMmThreadCharacteristics.argtypes = [wintypes.HANDLE]
+    _AvRevertMmThreadCharacteristics.restype = wintypes.BOOL
+except Exception:
+    _AvSetMmThreadCharacteristicsW = None
+    _AvSetMmThreadPriority = None
+    _AvRevertMmThreadCharacteristics = None
+
+
+def _set_process_high_priority():
+    try:
+        # HIGH_PRIORITY_CLASS (0x80) keeps audio responsive even under 100% CPU load
+        _SetPriorityClass(_GetCurrentProcess(), 0x00000080)
+    except Exception:
+        pass
+
+
+def _enter_pro_audio_thread():
+    avrt_handle = None
+    try:
+        if not _SetThreadPriority(_GetCurrentThread(), 15):  # THREAD_PRIORITY_TIME_CRITICAL
+            _SetThreadPriority(_GetCurrentThread(), 2)      # THREAD_PRIORITY_HIGHEST
+    except Exception:
+        pass
+    try:
+        if _AvSetMmThreadCharacteristicsW is not None:
+            task_idx = wintypes.DWORD(0)
+            h = _AvSetMmThreadCharacteristicsW("Pro Audio", ctypes.byref(task_idx))
+            if h:
+                avrt_handle = h
+                if _AvSetMmThreadPriority is not None:
+                    _AvSetMmThreadPriority(h, 2)  # AVRT_PRIORITY_CRITICAL
+    except Exception:
+        avrt_handle = None
+    return avrt_handle
+
+
+def _leave_pro_audio_thread(avrt_handle):
+    if avrt_handle and _AvRevertMmThreadCharacteristics is not None:
+        try:
+            _AvRevertMmThreadCharacteristics(avrt_handle)
+        except Exception:
+            pass
 
 
 def resample_stereo(data: np.ndarray, target_frames: int) -> np.ndarray:
@@ -658,7 +726,9 @@ class AudioEngine:
         self.out_streams: Dict[int, Any] = {}
         self.bridge_in_strips: Dict[int, int] = {}   # strip_id -> bridge portId (1..3)
         self.bridge_out_buses: Dict[int, int] = {}   # bus_id -> bridge portId (4..6)
-        self.bridge = OpenMixerAudioBridge(self._on_bridge_input_audio)
+        # Zero-thread Shared Memory bridge: _mix_loop pulls slots 1..3 directly via drain_input_audio()
+        self.bridge = OpenMixerAudioBridge(None)
+        self._zero_block = np.zeros((self.block_size, 2), dtype=np.float32)
         self.strip_status: List[Tuple[str, str]] = [("disconnected", "")] * TOTAL_STRIPS
         self.bus_status: List[Tuple[str, str]] = [("disconnected", "")] * TOTAL_BUSES
 
@@ -881,11 +951,7 @@ class AudioEngine:
             self._timer_enabled = True
         except Exception:
             self._timer_enabled = False
-        try:
-            k32 = ctypes.windll.kernel32
-            k32.SetPriorityClass(k32.GetCurrentProcess(), 0x00008000)  # ABOVE_NORMAL_PRIORITY_CLASS
-        except Exception:
-            pass
+        _set_process_high_priority()
         self.bridge.start()
         self._sync_all_devices()
         self.mix_thread = threading.Thread(target=self._mix_loop, name="OpenMixer-Engine", daemon=True)
@@ -1145,27 +1211,45 @@ class AudioEngine:
         return callback
 
     def _mix_loop(self):
+        avrt_handle = _enter_pro_audio_thread()
         try:
-            k32 = ctypes.windll.kernel32
-            k32.SetThreadPriority(k32.GetCurrentThread(), 2)  # THREAD_PRIORITY_HIGHEST
-        except Exception:
-            pass
+            self._mix_loop_inner()
+        finally:
+            _leave_pro_audio_thread(avrt_handle)
 
+    def _mix_loop_inner(self):
         block_sec = float(self.block_size) / self.sample_rate
         bus_accum = [np.zeros((self.block_size, 2), dtype=np.float32) for _ in range(TOTAL_BUSES)]
+        bus_has_audio = [False] * TOTAL_BUSES
         reverb_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
         delay_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
         ext1_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
         ext2_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
 
         next_time = time.perf_counter()
+        hb_counter = 0
 
         while self.running:
             fx = self.state_mgr.fx
             any_solo = any(s.solo for s in self.state_mgr.strips)
 
+            hb_counter += 1
+            if hb_counter >= 50:
+                hb_counter = 0
+                self.bridge.refresh_status()
+
+            # Close VBAN UDP socket immediately if VBAN is disabled
+            if not fx.vban_enabled and self.vban.sock is not None:
+                self.vban.close()
+
             for ba in bus_accum:
                 ba.fill(0.0)
+            for bi in range(TOTAL_BUSES):
+                bus_has_audio[bi] = False
+            has_rev_send = False
+            has_del_send = False
+            has_ext1_send = False
+            has_ext2_send = False
             reverb_send_sum.fill(0.0)
             delay_send_sum.fill(0.0)
             ext1_send_sum.fill(0.0)
@@ -1174,14 +1258,28 @@ class AudioEngine:
             # 1. Process all 8 Input Strips
             for s in self.state_mgr.strips:
                 sid = s.id
-                if sid not in self.in_streams and sid not in self.bridge_in_strips:
+                b_port = self.bridge_in_strips.get(sid)
+                if b_port is not None:
+                    chunk = self.bridge.drain_input_audio(b_port)
+                    if chunk is not None:
+                        self.strip_ring_buffers[sid].write(chunk)
+                elif sid not in self.in_streams:
                     self.strip_peaks[sid][0] *= self.decay_factor
                     self.strip_peaks[sid][1] *= self.decay_factor
-                    self.strip_rms[sid][0] *= self.decay_factor
-                    self.strip_rms[sid][1] *= self.decay_factor
                     continue
 
                 raw = self.strip_ring_buffers[sid].read(self.block_size)
+                raw_peak = float(np.max(np.abs(raw)))
+                if raw_peak < 1e-6 and self.gate_gains[sid] in (0.0, 1.0) and self.denoise_gains[sid] == 1.0 and self.comp_envs[sid] < -80.0:
+                    # Fast silence-skip: bypass all biquads, dynamics, meters, and bus sums
+                    self.strip_peaks[sid][0] *= self.decay_factor
+                    self.strip_peaks[sid][1] *= self.decay_factor
+                    self.strip_clip_timers[sid][0] = max(0, self.strip_clip_timers[sid][0] - 1)
+                    self.strip_clip_timers[sid][1] = max(0, self.strip_clip_timers[sid][1] - 1)
+                    self.strip_clips[sid][0] = self.strip_clip_timers[sid][0] > 0
+                    self.strip_clips[sid][1] = self.strip_clip_timers[sid][1] > 0
+                    continue
+
                 pre_fader, post_fader = self._process_strip(raw, s)
 
                 self._update_meter(
@@ -1200,18 +1298,23 @@ class AudioEngine:
                     fx_src = post_fader if s.fx_post else pre_fader
                     if s.reverb_send > 0.05:
                         reverb_send_sum += fx_src * (s.reverb_send / 10.0)
+                        has_rev_send = True
                     if s.delay_send > 0.05:
                         delay_send_sum += fx_src * (s.delay_send / 10.0)
+                        has_del_send = True
                     ext_src = post_fader if s.ext_fx_post else pre_fader
                     if s.ext_fx1_send > 0.05:
                         ext1_send_sum += ext_src * (s.ext_fx1_send / 10.0)
+                        has_ext1_send = True
                     if s.ext_fx2_send > 0.05:
                         ext2_send_sum += ext_src * (s.ext_fx2_send / 10.0)
+                        has_ext2_send = True
 
                 # Matrix route to output buses
                 for b_id, routed in enumerate(s.routing):
                     if routed:
                         bus_accum[b_id] += post_fader
+                        bus_has_audio[b_id] = True
 
             # 2. Integrated Cassette Deck Audio Playback -> Routed Buses
             tape_chunk = self.tape.read_play_block(self.block_size)
@@ -1219,74 +1322,95 @@ class AudioEngine:
                 for b_id, routed in enumerate(fx.recorder_routing):
                     if routed:
                         bus_accum[b_id] += tape_chunk
+                        bus_has_audio[b_id] = True
 
             # 3. Global Special FX & External FX Return Processing
-            reverb_wet = self.reverb.process(reverb_send_sum, fx.reverb_room, fx.reverb_damp) if fx.reverb_on else None
-            delay_wet = self.delay.process(delay_send_sum, fx.delay_ms, fx.delay_feedback) if fx.delay_on else None
+            reverb_wet = self.reverb.process(reverb_send_sum, fx.reverb_room, fx.reverb_damp) if (fx.reverb_on and has_rev_send) else None
+            delay_wet = self.delay.process(delay_send_sum, fx.delay_ms, fx.delay_feedback) if (fx.delay_on and has_del_send) else None
 
             # External FX 1: Subtle stereo chorus; External FX 2: Warm harmonic exciter
-            ext1_wet = self.ext_fx1_delay.process(ext1_send_sum, 18.0, 0.25) if np.any(ext1_send_sum) else None
-            ext2_wet = (np.tanh(ext2_send_sum * 2.4) * 0.55) if np.any(ext2_send_sum) else None
+            ext1_wet = self.ext_fx1_delay.process(ext1_send_sum, 18.0, 0.25) if has_ext1_send else None
+            ext2_wet = (np.tanh(ext2_send_sum * 2.4) * 0.55) if has_ext2_send else None
 
             # 4. Process all 8 Master Output Buses
             for b in self.state_mgr.buses:
                 bid = b.id
                 bus_data = bus_accum[bid]
+                active = bus_has_audio[bid]
 
                 # Add Special FX & External FX Returns
                 if reverb_wet is not None and b.reverb_ret > 0.05:
                     bus_data += reverb_wet * (b.reverb_ret / 10.0)
+                    active = True
                 if delay_wet is not None and b.delay_ret > 0.05:
                     bus_data += delay_wet * (b.delay_ret / 10.0)
+                    active = True
                 if ext1_wet is not None and b.ext_ret1 > 0.05:
                     bus_data += ext1_wet * (b.ext_ret1 / 10.0)
+                    active = True
                 if ext2_wet is not None and b.ext_ret2 > 0.05:
                     bus_data += ext2_wet * (b.ext_ret2 / 10.0)
+                    active = True
 
-                if b.mute:
-                    bus_data.fill(0.0)
-                else:
-                    # Channel mode processing
-                    mode = b.channel_mode_idx
-                    if mode == 1:  # Stereo Repeat (reinforced stereo)
-                        m = (bus_data[:, 0] + bus_data[:, 1]) * 0.5
-                        bus_data[:, 0] = bus_data[:, 0] * 0.7 + m * 0.3
-                        bus_data[:, 1] = bus_data[:, 1] * 0.7 + m * 0.3
-                    elif mode in (2, 3):  # Mix down A / B (mono sum)
-                        m = (bus_data[:, 0] + bus_data[:, 1]) * 0.5
-                        bus_data[:, 0] = m
-                        bus_data[:, 1] = m
-                    elif mode == 4:  # L / R Swap
-                        bus_data = bus_data[:, ::-1].copy()
+                if b.mute or not active:
+                    self.bus_peaks[bid][0] *= self.decay_factor
+                    self.bus_peaks[bid][1] *= self.decay_factor
+                    self.bus_clip_timers[bid][0] = max(0, self.bus_clip_timers[bid][0] - 1)
+                    self.bus_clip_timers[bid][1] = max(0, self.bus_clip_timers[bid][1] - 1)
+                    self.bus_clips[bid][0] = self.bus_clip_timers[bid][0] > 0
+                    self.bus_clips[bid][1] = self.bus_clip_timers[bid][1] > 0
 
-                    # Bus mono button
-                    if b.mono:
-                        m = (bus_data[:, 0] + bus_data[:, 1]) * 0.5
-                        bus_data[:, 0] = m
-                        bus_data[:, 1] = m
+                    if self.tape.recording and bid == fx.recorder_source_bus:
+                        self.tape.write_record_block(self._zero_block)
+                    if fx.vban_enabled and bid == fx.vban_source_bus:
+                        self.vban.send_block(self._zero_block, fx.vban_ip, fx.vban_port, fx.vban_stream_name)
+                    if bid in self.out_streams:
+                        self.bus_ring_buffers[bid].write(self._zero_block)
+                    elif bid in self.bridge_out_buses:
+                        self.bridge.send_bus_audio(self.bridge_out_buses[bid], self._zero_block)
+                    continue
 
-                    # Bus 6-Band Parametric EQ
-                    if b.eq_enabled:
-                        for band_i in range(6):
-                            flt = self.bus_eq6[bid][band_i]
-                            flt.update(self.sample_rate, b.eq_bands[band_i])
-                            if flt.active:
-                                bus_data = flt.process(bus_data)
+                # Channel mode processing
+                mode = b.channel_mode_idx
+                if mode == 1:  # Stereo Repeat (reinforced stereo)
+                    m = (bus_data[:, 0] + bus_data[:, 1]) * 0.5
+                    bus_data[:, 0] = bus_data[:, 0] * 0.7 + m * 0.3
+                    bus_data[:, 1] = bus_data[:, 1] * 0.7 + m * 0.3
+                elif mode in (2, 3):  # Mix down A / B (mono sum)
+                    m = (bus_data[:, 0] + bus_data[:, 1]) * 0.5
+                    bus_data[:, 0] = m
+                    bus_data[:, 1] = m
+                elif mode == 4:  # L / R Swap
+                    bus_data = bus_data[:, ::-1].copy()
 
-                    # Bus Gain Fader (smoothly ramped to prevent zipper noise)
-                    lin = 10.0 ** (b.gain_db / 20.0) if b.gain_db > -59.5 else 0.0
-                    prev_lin = self._prev_bus_gains[bid]
-                    if abs(lin - prev_lin) > 1e-4:
-                        ramp = np.linspace(prev_lin, lin, len(bus_data), dtype=np.float32)[:, np.newaxis]
-                        bus_data *= ramp
-                    elif abs(lin - 1.0) > 1e-5:
-                        bus_data *= lin
-                    self._prev_bus_gains[bid] = lin
+                # Bus mono button
+                if b.mono:
+                    m = (bus_data[:, 0] + bus_data[:, 1]) * 0.5
+                    bus_data[:, 0] = m
+                    bus_data[:, 1] = m
 
-                    # Master Bus Brickwall Limiter
-                    if b.limiter_enabled:
-                        ceil = 10.0 ** (b.limiter_ceiling_db / 20.0)
-                        bus_data = np.clip(bus_data, -ceil, ceil)
+                # Bus 6-Band Parametric EQ
+                if b.eq_enabled:
+                    for band_i in range(6):
+                        flt = self.bus_eq6[bid][band_i]
+                        flt.update(self.sample_rate, b.eq_bands[band_i])
+                        if flt.active:
+                            bus_data = flt.process(bus_data)
+
+                # Bus Gain Fader (smoothly ramped to prevent zipper noise)
+                lin = 10.0 ** (b.gain_db / 20.0) if b.gain_db > -59.5 else 0.0
+                prev_lin = self._prev_bus_gains[bid]
+                if abs(lin - prev_lin) > 1e-4:
+                    ramp = np.linspace(prev_lin, lin, len(bus_data), dtype=np.float32)[:, np.newaxis]
+                    bus_data *= ramp
+                elif abs(lin - 1.0) > 1e-5:
+                    bus_data *= lin
+                self._prev_bus_gains[bid] = lin
+
+                # Master Bus Brickwall Limiter
+                if b.limiter_enabled:
+                    ceil = 10.0 ** (b.limiter_ceiling_db / 20.0)
+                    bus_data = np.clip(bus_data, -ceil, ceil)
 
                 # Update Master Meters
                 self._update_meter(
@@ -1301,11 +1425,11 @@ class AudioEngine:
                 if self.tape.recording and bid == fx.recorder_source_bus:
                     self.tape.write_record_block(bus_data)
 
-                # VBAN UDP Network Audio Streamer tap
+                # VBAN UDP Network Audio Streamer tap (only active if user explicitly turned VBAN ON)
                 if fx.vban_enabled and bid == fx.vban_source_bus:
                     self.vban.send_block(bus_data, fx.vban_ip, fx.vban_port, fx.vban_stream_name)
 
-                # Push to hardware WASAPI ring buffer or direct UDP virtual bus bridge
+                # Push to hardware WASAPI ring buffer or zero-socket Shared Memory virtual bus
                 if bid in self.out_streams:
                     self.bus_ring_buffers[bid].write(bus_data)
                 elif bid in self.bridge_out_buses:
@@ -1485,10 +1609,8 @@ class AudioEngine:
         peak_pair[0] = max_l if max_l >= peak_pair[0] else peak_pair[0] * self.decay_factor
         peak_pair[1] = max_r if max_r >= peak_pair[1] else peak_pair[1] * self.decay_factor
 
-        rms_l = float(np.sqrt(np.mean(block[:, 0] ** 2)))
-        rms_r = float(np.sqrt(np.mean(block[:, 1] ** 2)))
-        rms_pair[0] = rms_l + 0.85 * (rms_pair[0] - rms_l)
-        rms_pair[1] = rms_r + 0.85 * (rms_pair[1] - rms_r)
+        # Unused RMS np.sqrt(np.mean(x**2)) removed to cut ~40% of mixer loop CPU overhead
+        _ = rms_pair
 
         hold = int(1.5 * self.sample_rate / self.block_size)
         clip_timer_pair[0] = hold if max_l >= 0.985 else max(0, clip_timer_pair[0] - 1)

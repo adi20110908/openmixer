@@ -6,7 +6,7 @@
 //   1-4  OpenMixer B1          (PID D004, Recording / Mic ONLY   <- Fed by Bus B1)
 //   1-5  OpenMixer B2          (PID D005, Recording / Mic ONLY   <- Fed by Bus B2)
 //   1-6  OpenMixer B3          (PID D006, Recording / Mic ONLY   <- Fed by Bus B3)
-// Bridges 48 kHz stereo PCM directly with OpenMixer.exe over localhost UDP port 32410.
+// Bridges 48 kHz stereo PCM directly with OpenMixer.exe over zero-socket Shared Memory (Global\OpenMixerAudioShm_v1).
 
 using System;
 using System.Collections.Concurrent;
@@ -26,11 +26,107 @@ namespace OpenMixerAudio
 {
     internal static class NativeMethods
     {
+        public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+        public const uint PAGE_READWRITE = 0x04;
+        public const uint FILE_MAP_ALL_ACCESS = 0x000F001F;
+        public const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
+        public const uint TIMER_ALL_ACCESS = 0x001F0003;
+        public const uint WAIT_OBJECT_0 = 0x00000000;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SECURITY_ATTRIBUTES
+        {
+            public int nLength;
+            public IntPtr lpSecurityDescriptor;
+            public int bInheritHandle;
+        }
+
         [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
         public static extern uint TimeBeginPeriod(uint uPeriod);
 
         [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
         public static extern uint TimeEndPeriod(uint uPeriod);
+
+        [DllImport("avrt.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr AvSetMmThreadCharacteristicsW(string taskName, out uint taskIndex);
+
+        [DllImport("avrt.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool AvSetMmThreadPriority(IntPtr avrtHandle, int priority);
+
+        [DllImport("avrt.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool AvRevertMmThreadCharacteristics(IntPtr avrtHandle);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr CreateWaitableTimerExW(IntPtr lpTimerAttributes, string lpTimerName, uint dwFlags, uint dwDesiredAccess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool SetWaitableTimer(IntPtr hTimer, ref long pDueTime, int lPeriod, IntPtr pfnCompletionRoutine, IntPtr lpArgToCompletionRoutine, [MarshalAs(UnmanagedType.Bool)] bool fResume);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr CreateFileMappingW(IntPtr hFile, ref SECURITY_ATTRIBUTES lpFileMappingAttributes, uint flProtect, uint dwMaximumSizeHigh, uint dwMaximumSizeLow, string lpName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr CreateFileMappingW(IntPtr hFile, IntPtr lpFileMappingAttributes, uint flProtect, uint dwMaximumSizeHigh, uint dwMaximumSizeLow, string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr MapViewOfFile(IntPtr hFileMappingObject, uint dwDesiredAccess, uint dwFileOffsetHigh, uint dwFileOffsetLow, UIntPtr dwNumberOfBytesToMap);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool UnmapViewOfFile(IntPtr lpBaseAddress);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr LocalFree(IntPtr hMem);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string stringSecurityDescriptor, uint stringSDRevision, out IntPtr securityDescriptor, out uint securityDescriptorSize);
+
+        private static readonly DateTime UnixEpoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        public static long UtcNowMs()
+        {
+            return (long)(DateTime.UtcNow - UnixEpoch).TotalMilliseconds;
+        }
+    }
+
+    internal sealed class ProAudioGuard : IDisposable
+    {
+        private IntPtr _avrtHandle = IntPtr.Zero;
+
+        public ProAudioGuard()
+        {
+            try
+            {
+                uint taskIdx = 0;
+                IntPtr h = NativeMethods.AvSetMmThreadCharacteristicsW("Pro Audio", out taskIdx);
+                if (h != IntPtr.Zero)
+                {
+                    _avrtHandle = h;
+                    NativeMethods.AvSetMmThreadPriority(h, 2); // AVRT_PRIORITY_CRITICAL
+                }
+            }
+            catch { }
+        }
+
+        public void Dispose()
+        {
+            IntPtr h = _avrtHandle;
+            _avrtHandle = IntPtr.Zero;
+            if (h != IntPtr.Zero)
+            {
+                try { NativeMethods.AvRevertMmThreadCharacteristics(h); } catch { }
+            }
+        }
     }
 
     internal static class Be
@@ -279,145 +375,295 @@ namespace OpenMixerAudio
         }
     }
 
-    internal sealed class UdpAudioBridge
+    internal sealed class SharedMemoryAudioBridge
     {
-        private readonly CableSpec[] _cables;
-        private UdpClient _udp;
-        private Thread _rxThread;
-        private volatile bool _running;
-        private readonly ConcurrentDictionary<string, IPEndPoint> _subscribers = new ConcurrentDictionary<string, IPEndPoint>();
-        private readonly ConcurrentDictionary<string, long> _subExpiry = new ConcurrentDictionary<string, long>();
-        private readonly byte[] _txScratch = new byte[4096];
+        public const uint SHM_MAGIC = 0x31584D4F; // "OMX1"
+        public const uint SHM_VERSION = 1;
+        public const int RING_CAP_FRAMES = 32768;
+        public const int CHANNELS = 2;
+        public const int SLOT_COUNT = 6;
+        public const int HEADER_BYTES = 64;
+        public const int SLOT_HDR_BYTES = 32;
+        public const int SLOT_HDRS_OFFSET = 64;
+        public const int RINGS_OFFSET = 256;
+        public const int RING_BYTES = RING_CAP_FRAMES * CHANNELS * 4; // 262144 bytes
+        public const int TOTAL_BYTES = RINGS_OFFSET + SLOT_COUNT * RING_BYTES; // 1573120 bytes
+        public const string GLOBAL_NAME = "Global\\OpenMixerAudioShm_v1";
+        public const string LOCAL_NAME = "Local\\OpenMixerAudioShm_v1";
 
-        public UdpAudioBridge(CableSpec[] cables)
+        private readonly CableSpec[] _cables;
+        private readonly string _customName;
+        private IntPtr _hMap = IntPtr.Zero;
+        private IntPtr _pView = IntPtr.Zero;
+        private volatile bool _running;
+        private Thread _hbThread;
+        private readonly object[] _slotLocks = new object[SLOT_COUNT];
+
+        public SharedMemoryAudioBridge(CableSpec[] cables, string customName = null)
         {
             _cables = cables;
+            _customName = customName;
+            for (int i = 0; i < SLOT_COUNT; i++) _slotLocks[i] = new object();
         }
+
+        private static int SlotHdrOffset(int slotIdx) { return SLOT_HDRS_OFFSET + slotIdx * SLOT_HDR_BYTES; }
+        private static int SlotRingOffset(int slotIdx) { return RINGS_OFFSET + slotIdx * RING_BYTES; }
 
         public void Start()
         {
             if (_running) return;
             _running = true;
-            _udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 32410));
-            // Ignore ICMP Port Unreachable exceptions on Windows UDP socket
+
+            IntPtr sdPtr = IntPtr.Zero;
+            IntPtr hMap = IntPtr.Zero;
+            string chosenName = null;
             try
             {
-                const int SIO_UDP_CONNRESET = -1744830452;
-                _udp.Client.IOControl((IOControlCode)SIO_UDP_CONNRESET, new byte[] { 0, 0, 0, 0 }, null);
-            }
-            catch { }
+                uint sdSize = 0;
+                bool hasSd = NativeMethods.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    "D:(A;;GA;;;WD)S:(ML;;NW;;;LW)", 1, out sdPtr, out sdSize);
 
-            _rxThread = new Thread(RxLoop) { IsBackground = true, Name = "OMX-UDP-RX", Priority = ThreadPriority.AboveNormal };
-            _rxThread.Start();
-            Logger.Info("UDP audio bridge listening on 127.0.0.1:32410");
+                string[] names = !string.IsNullOrEmpty(_customName)
+                    ? new[] { _customName }
+                    : new[] { GLOBAL_NAME, LOCAL_NAME };
+
+                foreach (string name in names)
+                {
+                    if (hasSd && sdPtr != IntPtr.Zero)
+                    {
+                        var sa = new NativeMethods.SECURITY_ATTRIBUTES
+                        {
+                            nLength = Marshal.SizeOf(typeof(NativeMethods.SECURITY_ATTRIBUTES)),
+                            lpSecurityDescriptor = sdPtr,
+                            bInheritHandle = 0
+                        };
+                        hMap = NativeMethods.CreateFileMappingW(
+                            NativeMethods.INVALID_HANDLE_VALUE, ref sa,
+                            NativeMethods.PAGE_READWRITE, 0, (uint)TOTAL_BYTES, name);
+                    }
+                    else
+                    {
+                        hMap = NativeMethods.CreateFileMappingW(
+                            NativeMethods.INVALID_HANDLE_VALUE, IntPtr.Zero,
+                            NativeMethods.PAGE_READWRITE, 0, (uint)TOTAL_BYTES, name);
+                    }
+                    if (hMap != IntPtr.Zero)
+                    {
+                        chosenName = name;
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                if (sdPtr != IntPtr.Zero) NativeMethods.LocalFree(sdPtr);
+            }
+
+            if (hMap == IntPtr.Zero)
+            {
+                Logger.Info("SharedMemory CreateFileMappingW failed err=" + Marshal.GetLastWin32Error());
+                _running = false;
+                return;
+            }
+
+            IntPtr pView = NativeMethods.MapViewOfFile(hMap, NativeMethods.FILE_MAP_ALL_ACCESS, 0, 0, (UIntPtr)TOTAL_BYTES);
+            if (pView == IntPtr.Zero)
+            {
+                Logger.Info("SharedMemory MapViewOfFile failed err=" + Marshal.GetLastWin32Error());
+                NativeMethods.CloseHandle(hMap);
+                _running = false;
+                return;
+            }
+
+            _hMap = hMap;
+            _pView = pView;
+
+            // Zero-initialize header + slot headers (preserve rings as clean zero)
+            byte[] zeros = new byte[RINGS_OFFSET];
+            Marshal.Copy(zeros, 0, _pView, RINGS_OFFSET);
+
+            Marshal.WriteInt32(_pView, 0, unchecked((int)SHM_MAGIC));
+            Marshal.WriteInt32(_pView, 4, (int)SHM_VERSION);
+            Marshal.WriteInt32(_pView, 8, RING_CAP_FRAMES);
+            Marshal.WriteInt32(_pView, 12, CHANNELS);
+            Marshal.WriteInt32(_pView, 16, ComputeAttachedMask());
+            Marshal.WriteInt32(_pView, 20, 0);
+            Marshal.WriteInt64(_pView, 24, NativeMethods.UtcNowMs());
+            Marshal.WriteInt64(_pView, 32, 0L);
+            Thread.MemoryBarrier();
+
+            _hbThread = new Thread(HeartbeatLoop) { IsBackground = true, Name = "OMX-SHM-HB", Priority = ThreadPriority.BelowNormal };
+            _hbThread.Start();
+            Logger.Info("SharedMemory audio bridge active: " + chosenName + " (zero sockets, " + TOTAL_BYTES + " bytes)");
+        }
+
+        private int ComputeAttachedMask()
+        {
+            int mask = 0;
+            if (_cables != null)
+            {
+                for (int i = 0; i < _cables.Length && i < SLOT_COUNT; i++)
+                {
+                    if (_cables[i].Attached) mask |= (1 << i);
+                }
+            }
+            return mask;
+        }
+
+        private void HeartbeatLoop()
+        {
+            while (_running)
+            {
+                IntPtr p = _pView;
+                if (p != IntPtr.Zero)
+                {
+                    Marshal.WriteInt32(p, 16, ComputeAttachedMask());
+                    Marshal.WriteInt64(p, 24, NativeMethods.UtcNowMs());
+                }
+                for (int i = 0; i < 5 && _running; i++) Thread.Sleep(100);
+            }
         }
 
         public void Stop()
         {
             _running = false;
-            try { if (_udp != null) _udp.Close(); } catch { }
-            try { if (_rxThread != null) _rxThread.Join(500); } catch { }
-        }
-
-        private void RxLoop()
-        {
-            IPEndPoint remote = new IPEndPoint(IPAddress.Any, 0);
-            float[] tmp = new float[2048 * 2];
-
-            while (_running)
+            try { if (_hbThread != null) _hbThread.Join(600); } catch { }
+            _hbThread = null;
+            IntPtr p = _pView;
+            _pView = IntPtr.Zero;
+            if (p != IntPtr.Zero)
             {
-                try
-                {
-                    byte[] pkt = _udp.Receive(ref remote);
-                    if (pkt == null || pkt.Length < 4) continue;
-
-                    // Magic check: OMXP, OMXS, OMXO
-                    if (pkt[0] != (byte)'O' || pkt[1] != (byte)'M' || pkt[2] != (byte)'X') continue;
-                    byte kind = pkt[3];
-
-                    if (kind == (byte)'P') // Ping
-                    {
-                        byte mask = 0;
-                        for (int i = 0; i < _cables.Length && i < 6; i++)
-                        {
-                            if (_cables[i].Attached) mask |= (byte)(1 << i);
-                        }
-                        byte[] pong = new byte[] { (byte)'O', (byte)'M', (byte)'X', (byte)'R', mask, 6 };
-                        _udp.Send(pong, pong.Length, remote);
-                    }
-                    else if (kind == (byte)'S') // Subscribe input audio streams
-                    {
-                        string k = remote.ToString();
-                        _subscribers[k] = new IPEndPoint(remote.Address, remote.Port);
-                        _subExpiry[k] = Environment.TickCount & 0x7FFFFFFF;
-                    }
-                    else if (kind == (byte)'O' && pkt.Length >= 8) // Bus Output Audio: OMXO + portId(1) + frames(u16 LE) + float32 stereo
-                    {
-                        int portId = pkt[4];
-                        int frames = pkt[5] | (pkt[6] << 8);
-                        if (portId >= 4 && portId <= 6 && frames > 0 && pkt.Length >= 7 + frames * 8)
-                        {
-                            int nFloats = frames * 2;
-                            if (tmp.Length < nFloats) tmp = new float[nFloats];
-                            Buffer.BlockCopy(pkt, 7, tmp, 0, frames * 8);
-                            _cables[portId - 1].MicRing.Write(tmp, 0, frames);
-                        }
-                    }
-                }
-                catch (SocketException)
-                {
-                    if (!_running) break;
-                }
-                catch (ObjectDisposedException)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    if (_running) Logger.Info("UDP Rx error: " + ex.Message);
-                }
+                try { Marshal.WriteInt64(p, 24, 0L); } catch { }
+                try { NativeMethods.UnmapViewOfFile(p); } catch { }
+            }
+            IntPtr h = _hMap;
+            _hMap = IntPtr.Zero;
+            if (h != IntPtr.Zero)
+            {
+                try { NativeMethods.CloseHandle(h); } catch { }
             }
         }
 
+        // Write Speaker-Input audio (portId 1..3) -> SHM slot 0..2
         public void PublishInputAudio(int portId, float[] stereoInterleaved, int frames)
         {
-            if (!_running || _subscribers.IsEmpty || frames <= 0) return;
+            if (!_running || frames <= 0 || portId < 1 || portId > 6) return;
+            IntPtr p = _pView;
+            if (p == IntPtr.Zero) return;
 
-            int nowTick = Environment.TickCount & 0x7FFFFFFF;
-            int offsetFrames = 0;
-            while (offsetFrames < frames)
+            int slot = portId - 1;
+            int hdrOff = SlotHdrOffset(slot);
+            int ringBase = SlotRingOffset(slot);
+
+            lock (_slotLocks[slot])
             {
-                int chunk = Math.Min(240, frames - offsetFrames); // <= 1927 bytes total (safe under UDP MTU)
-                int totalBytes = 7 + chunk * 8;
-                byte[] pkt;
-                lock (_txScratch)
+                long w = Marshal.ReadInt64(p, hdrOff);
+                long r = Marshal.ReadInt64(p, hdrOff + 8);
+                long avail = w - r;
+                if (avail < 0 || avail > 6144)
                 {
-                    _txScratch[0] = (byte)'O';
-                    _txScratch[1] = (byte)'M';
-                    _txScratch[2] = (byte)'X';
-                    _txScratch[3] = (byte)'I';
-                    _txScratch[4] = (byte)portId;
-                    _txScratch[5] = (byte)(chunk & 0xFF);
-                    _txScratch[6] = (byte)((chunk >> 8) & 0xFF);
-                    Buffer.BlockCopy(stereoInterleaved, offsetFrames * 8, _txScratch, 7, chunk * 8);
-                    pkt = new byte[totalBytes];
-                    Buffer.BlockCopy(_txScratch, 0, pkt, 0, totalBytes);
+                    // Reader stalled or absent; keep writer moving without huge backlog
+                    if (avail > 6144 && (avail - frames) > 6144)
+                    {
+                        // Avoid corrupting unread active region; only snap read pointer if client appears dead
+                        long cliHb = Marshal.ReadInt64(p, 32);
+                        if (cliHb == 0 || Math.Abs(NativeMethods.UtcNowMs() - cliHb) > 2500)
+                        {
+                            Marshal.WriteInt64(p, hdrOff + 8, w);
+                        }
+                    }
                 }
 
-                foreach (var kv in _subscribers)
+                if (frames > RING_CAP_FRAMES)
                 {
-                    long last;
-                    if (!_subExpiry.TryGetValue(kv.Key, out last) || unchecked((nowTick - (int)last)) > 5000)
-                    {
-                        IPEndPoint removed;
-                        long remT;
-                        _subscribers.TryRemove(kv.Key, out removed);
-                        _subExpiry.TryRemove(kv.Key, out remT);
-                        continue;
-                    }
-                    try { _udp.Send(pkt, pkt.Length, kv.Value); } catch { }
+                    int skip = frames - 1920;
+                    frames = 1920;
+                    WriteRingFrames(p, ringBase, w, stereoInterleaved, skip * 2, frames);
+                    w += frames;
                 }
-                offsetFrames += chunk;
+                else
+                {
+                    WriteRingFrames(p, ringBase, w, stereoInterleaved, 0, frames);
+                    w += frames;
+                }
+
+                Thread.MemoryBarrier();
+                Marshal.WriteInt64(p, hdrOff, w);
+                Marshal.WriteInt32(p, hdrOff + 16, 1);
+            }
+        }
+
+        private static void WriteRingFrames(IntPtr pView, int ringBase, long writeFrame, float[] src, int floatOffset, int frames)
+        {
+            int idx = (int)(writeFrame & (RING_CAP_FRAMES - 1));
+            int first = Math.Min(frames, RING_CAP_FRAMES - idx);
+            int second = frames - first;
+            Marshal.Copy(src, floatOffset, IntPtr.Add(pView, ringBase + idx * 8), first * 2);
+            if (second > 0)
+            {
+                Marshal.Copy(src, floatOffset + first * 2, IntPtr.Add(pView, ringBase), second * 2);
+            }
+        }
+
+        // Read Bus-Output audio (portId 4..6) <- SHM slot 3..5
+        public int ReadBusAudio(int portId, float[] dstInterleaved, int framesNeeded)
+        {
+            if (!_running || framesNeeded <= 0 || portId < 1 || portId > 6)
+            {
+                Array.Clear(dstInterleaved, 0, Math.Max(0, framesNeeded * 2));
+                return 0;
+            }
+            IntPtr p = _pView;
+            if (p == IntPtr.Zero)
+            {
+                Array.Clear(dstInterleaved, 0, framesNeeded * 2);
+                return 0;
+            }
+
+            int slot = portId - 1;
+            int hdrOff = SlotHdrOffset(slot);
+            int ringBase = SlotRingOffset(slot);
+
+            lock (_slotLocks[slot])
+            {
+                long w = Marshal.ReadInt64(p, hdrOff);
+                long r = Marshal.ReadInt64(p, hdrOff + 8);
+                long avail = w - r;
+                if (avail < 0 || avail > RING_CAP_FRAMES - 128)
+                {
+                    r = Math.Max(0, w - 1440);
+                    avail = w - r;
+                    Marshal.WriteInt64(p, hdrOff + 8, r);
+                }
+                else if (avail > 4800)
+                {
+                    // Keep mic latency tight (~30 ms)
+                    r = w - 1440;
+                    avail = w - r;
+                    Marshal.WriteInt64(p, hdrOff + 8, r);
+                }
+
+                int take = (int)Math.Min(framesNeeded, Math.Max(0, avail));
+                if (take > 0)
+                {
+                    Thread.MemoryBarrier();
+                    int idx = (int)(r & (RING_CAP_FRAMES - 1));
+                    int first = Math.Min(take, RING_CAP_FRAMES - idx);
+                    int second = take - first;
+                    Marshal.Copy(IntPtr.Add(p, ringBase + idx * 8), dstInterleaved, 0, first * 2);
+                    if (second > 0)
+                    {
+                        Marshal.Copy(IntPtr.Add(p, ringBase), dstInterleaved, first * 2, second * 2);
+                    }
+                    r += take;
+                    Thread.MemoryBarrier();
+                    Marshal.WriteInt64(p, hdrOff + 8, r);
+                }
+                if (take < framesNeeded)
+                {
+                    Array.Clear(dstInterleaved, take * 2, (framesNeeded - take) * 2);
+                }
+                return take;
             }
         }
     }
@@ -425,12 +671,12 @@ namespace OpenMixerAudio
     internal sealed class UsbipServer
     {
         private readonly CableSpec[] _cables;
-        private readonly UdpAudioBridge _bridge;
+        private readonly SharedMemoryAudioBridge _bridge;
         private TcpListener _listener;
         private Thread _acceptThread;
         private volatile bool _running;
 
-        public UsbipServer(CableSpec[] cables, UdpAudioBridge bridge)
+        public UsbipServer(CableSpec[] cables, SharedMemoryAudioBridge bridge)
         {
             _cables = cables;
             _bridge = bridge;
@@ -623,47 +869,84 @@ namespace OpenMixerAudio
                 long nextTick = sw.ElapsedTicks;
                 long ticksPerMs = Stopwatch.Frequency / 1000;
                 float[] micTmp = new float[2048 * 2];
+                byte[] repScratch = new byte[65536];
+                IntPtr hTimer = IntPtr.Zero;
 
                 try
                 {
-                    foreach (var job in isoQueue.GetConsumingEnumerable())
+                    hTimer = NativeMethods.CreateWaitableTimerExW(
+                        IntPtr.Zero, null,
+                        NativeMethods.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                        NativeMethods.TIMER_ALL_ACCESS);
+                    if (hTimer == IntPtr.Zero)
                     {
-                        if (!_running || Thread.VolatileRead(ref loopAlive) == 0) break;
-                        byte dummy;
-                        if (unlinked.TryRemove(job.Seqnum, out dummy)) continue;
+                        hTimer = NativeMethods.CreateWaitableTimerExW(
+                            IntPtr.Zero, null, 0, NativeMethods.TIMER_ALL_ACCESS);
+                    }
+                }
+                catch { hTimer = IntPtr.Zero; }
 
-                        long waitTicks = job.NumPackets * ticksPerMs;
-                        long target = nextTick + waitTicks;
-                        long now = sw.ElapsedTicks;
-                        if (target < now - 40 * ticksPerMs)
+                using (new ProAudioGuard())
+                {
+                    try
+                    {
+                        foreach (var job in isoQueue.GetConsumingEnumerable())
                         {
-                            // Reset phase if Windows paused/started streaming
-                            nextTick = now;
-                            target = now + waitTicks;
-                        }
-                        while (now < target && Thread.VolatileRead(ref loopAlive) != 0 && _running)
-                        {
-                            long remMs = (target - now) / ticksPerMs;
-                            if (remMs >= 2) Thread.Sleep((int)(remMs - 1));
-                            else if (target - now > ticksPerMs / 8) Thread.Sleep(0);
-                            now = sw.ElapsedTicks;
-                        }
-                        nextTick = target;
+                            if (!_running || Thread.VolatileRead(ref loopAlive) == 0) break;
+                            byte dummy;
+                            if (unlinked.TryRemove(job.Seqnum, out dummy)) continue;
 
-                        if (Thread.VolatileRead(ref loopAlive) == 0 || !_running) break;
-                        if (unlinked.TryRemove(job.Seqnum, out dummy)) continue;
+                            long waitTicks = job.NumPackets * ticksPerMs;
+                            long target = nextTick + waitTicks;
+                            long now = sw.ElapsedTicks;
+                            if (target < now - 40 * ticksPerMs)
+                            {
+                                // Reset phase if Windows paused/started streaming
+                                nextTick = now;
+                                target = now + waitTicks;
+                            }
+                            if (now < target && Thread.VolatileRead(ref loopAlive) != 0 && _running)
+                            {
+                                long remTicks = target - now;
+                                if (hTimer != IntPtr.Zero)
+                                {
+                                    long due100ns = -(remTicks * 10000000L / Stopwatch.Frequency);
+                                    if (due100ns < -500L) // > 0.05 ms
+                                    {
+                                        NativeMethods.SetWaitableTimer(hTimer, ref due100ns, 0, IntPtr.Zero, IntPtr.Zero, false);
+                                        NativeMethods.WaitForSingleObject(hTimer, 50);
+                                    }
+                                }
+                                else
+                                {
+                                    long remMs = remTicks / ticksPerMs;
+                                    if (remMs >= 2) Thread.Sleep((int)(remMs - 1));
+                                }
+                            }
+                            nextTick = target;
 
-                        if (job.Direction == 0) // Speaker OUT -> OpenMixer Input
-                        {
-                            ProcessIsoOutAndReply(ns, sendLock, cable, job);
+                            if (Thread.VolatileRead(ref loopAlive) == 0 || !_running) break;
+                            if (unlinked.TryRemove(job.Seqnum, out dummy)) continue;
+
+                            if (job.Direction == 0) // Speaker OUT -> OpenMixer Input
+                            {
+                                ProcessIsoOutAndReply(ns, sendLock, cable, job, ref repScratch);
+                            }
+                            else // Mic IN <- OpenMixer Bus B1/B2/B3
+                            {
+                                ProcessIsoInAndReply(ns, sendLock, cable, job, ref micTmp, ref repScratch);
+                            }
                         }
-                        else // Mic IN <- OpenMixer Bus B1/B2/B3
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (hTimer != IntPtr.Zero)
                         {
-                            ProcessIsoInAndReply(ns, sendLock, cable, job, ref micTmp);
+                            try { NativeMethods.CloseHandle(hTimer); } catch { }
                         }
                     }
                 }
-                catch { }
             }) { IsBackground = true, Priority = ThreadPriority.Highest, Name = "OMX-ISO-" + cable.BusId };
             isoThread.Start();
 
@@ -760,7 +1043,7 @@ namespace OpenMixerAudio
             }
         }
 
-        private void ProcessIsoOutAndReply(NetworkStream ns, object sendLock, CableSpec cable, IsoJob job)
+        private void ProcessIsoOutAndReply(NetworkStream ns, object sendLock, CableSpec cable, IsoJob job, ref byte[] repScratch)
         {
             int n = job.NumPackets;
             byte[] iso = job.IsoDescBytes;
@@ -815,17 +1098,19 @@ namespace OpenMixerAudio
                 }
             }
 
-            byte[] rep = new byte[48 + iso.Length];
-            Be.PutU32(rep, 0, 3);
-            Be.PutU32(rep, 4, job.Seqnum);
-            Be.PutI32(rep, 20, 0);
-            Be.PutI32(rep, 24, totalBytes);
-            Be.PutI32(rep, 32, n);
-            Buffer.BlockCopy(iso, 0, rep, 48, iso.Length);
-            lock (sendLock) { ns.Write(rep, 0, rep.Length); }
+            int repLen = 48 + iso.Length;
+            if (repScratch.Length < repLen) repScratch = new byte[repLen * 2];
+            Array.Clear(repScratch, 0, 48);
+            Be.PutU32(repScratch, 0, 3);
+            Be.PutU32(repScratch, 4, job.Seqnum);
+            Be.PutI32(repScratch, 20, 0);
+            Be.PutI32(repScratch, 24, totalBytes);
+            Be.PutI32(repScratch, 32, n);
+            Buffer.BlockCopy(iso, 0, repScratch, 48, iso.Length);
+            lock (sendLock) { ns.Write(repScratch, 0, repLen); }
         }
 
-        private void ProcessIsoInAndReply(NetworkStream ns, object sendLock, CableSpec cable, IsoJob job, ref float[] micTmp)
+        private void ProcessIsoInAndReply(NetworkStream ns, object sendLock, CableSpec cable, IsoJob job, ref float[] micTmp, ref byte[] repScratch)
         {
             int n = job.NumPackets;
             byte[] iso = job.IsoDescBytes;
@@ -833,15 +1118,17 @@ namespace OpenMixerAudio
             int payloadBytes = framesNeeded * 6;
             if (micTmp.Length < framesNeeded * 2) micTmp = new float[framesNeeded * 2];
 
-            cable.MicRing.Read(micTmp, framesNeeded);
+            _bridge.ReadBusAudio(cable.Id, micTmp, framesNeeded);
             float gain = cable.Mute ? 0f : (cable.VolumeQ8 == 0 ? 1f : (float)Math.Pow(10.0, (cable.VolumeQ8 / 256.0) / 20.0));
 
-            byte[] rep = new byte[48 + payloadBytes + iso.Length];
-            Be.PutU32(rep, 0, 3);
-            Be.PutU32(rep, 4, job.Seqnum);
-            Be.PutI32(rep, 20, 0);
-            Be.PutI32(rep, 24, payloadBytes);
-            Be.PutI32(rep, 32, n);
+            int repLen = 48 + payloadBytes + iso.Length;
+            if (repScratch.Length < repLen) repScratch = new byte[repLen * 2];
+            Array.Clear(repScratch, 0, 48);
+            Be.PutU32(repScratch, 0, 3);
+            Be.PutU32(repScratch, 4, job.Seqnum);
+            Be.PutI32(repScratch, 20, 0);
+            Be.PutI32(repScratch, 24, payloadBytes);
+            Be.PutI32(repScratch, 32, n);
 
             int pOff = 48;
             int fi = 0;
@@ -853,12 +1140,12 @@ namespace OpenMixerAudio
                 if (fr > 1f) fr = 1f; else if (fr < -1f) fr = -1f;
                 int il = (int)(fl * 8388607f);
                 int ir = (int)(fr * 8388607f);
-                rep[pOff++] = (byte)(il & 0xFF);
-                rep[pOff++] = (byte)((il >> 8) & 0xFF);
-                rep[pOff++] = (byte)((il >> 16) & 0xFF);
-                rep[pOff++] = (byte)(ir & 0xFF);
-                rep[pOff++] = (byte)((ir >> 8) & 0xFF);
-                rep[pOff++] = (byte)((ir >> 16) & 0xFF);
+                repScratch[pOff++] = (byte)(il & 0xFF);
+                repScratch[pOff++] = (byte)((il >> 8) & 0xFF);
+                repScratch[pOff++] = (byte)((il >> 16) & 0xFF);
+                repScratch[pOff++] = (byte)(ir & 0xFF);
+                repScratch[pOff++] = (byte)((ir >> 8) & 0xFF);
+                repScratch[pOff++] = (byte)((ir >> 16) & 0xFF);
             }
 
             for (int p = 0; p < n; p++)
@@ -869,8 +1156,8 @@ namespace OpenMixerAudio
                 Be.PutI32(iso, o + 8, 288);
                 Be.PutI32(iso, o + 12, 0);
             }
-            Buffer.BlockCopy(iso, 0, rep, 48 + payloadBytes, iso.Length);
-            lock (sendLock) { ns.Write(rep, 0, rep.Length); }
+            Buffer.BlockCopy(iso, 0, repScratch, 48 + payloadBytes, iso.Length);
+            lock (sendLock) { ns.Write(repScratch, 0, repLen); }
         }
 
         private static int HandleControl(
@@ -1289,7 +1576,7 @@ namespace OpenMixerAudio
             new CableSpec { Id = 6, Pid = 0xD006, BusId = "1-6", Name = "OpenMixer B3",          Serial = "OMIX-MIC3", IsSpeaker = false },
         };
 
-        private UdpAudioBridge _bridge;
+        private SharedMemoryAudioBridge _bridge;
         private UsbipServer _usbip;
         private Thread _attachWatchdog;
         private volatile bool _running;
@@ -1300,8 +1587,9 @@ namespace OpenMixerAudio
             _running = true;
             Logger.Init(consoleMode);
             NativeMethods.TimeBeginPeriod(1);
+            try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; } catch { }
 
-            _bridge = new UdpAudioBridge(Cables);
+            _bridge = new SharedMemoryAudioBridge(Cables);
             _bridge.Start();
 
             _usbip = new UsbipServer(Cables, _bridge);
@@ -1443,7 +1731,27 @@ namespace OpenMixerAudio
                 return 8;
             }
 
-            Console.WriteLine("SELF_TEST_OK: 6 unidirectional UAC2 descriptors (145B Speaker-only / 145B Mic-only), AudioRingBuffer & pnputil parser verified.");
+            var testBridge = new SharedMemoryAudioBridge(null, "Local\\OpenMixerAudioShm_SelfTest_v1");
+            testBridge.Start();
+            try
+            {
+                float[] shmSrc = new float[96];
+                for (int i = 0; i < 48; i++) { shmSrc[i * 2] = 0.5f; shmSrc[i * 2 + 1] = -0.5f; }
+                testBridge.PublishInputAudio(4, shmSrc, 48);
+                float[] shmDst = new float[96];
+                int shmGot = testBridge.ReadBusAudio(4, shmDst, 48);
+                if (shmGot != 48 || Math.Abs(shmDst[0] - 0.5f) > 1e-5f || Math.Abs(shmDst[1] + 0.5f) > 1e-5f)
+                {
+                    Console.Error.WriteLine("FAIL shm bridge roundtrip");
+                    return 9;
+                }
+            }
+            finally
+            {
+                testBridge.Stop();
+            }
+
+            Console.WriteLine("SELF_TEST_OK: 6 unidirectional UAC2 descriptors (145B Speaker-only / 145B Mic-only), SharedMemoryAudioBridge, AudioRingBuffer & pnputil parser verified.");
             return 0;
         }
 

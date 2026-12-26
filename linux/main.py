@@ -5,6 +5,13 @@ PipeWire + PulseAudio Virtual Audio Mixer for Ubuntu, Fedora & AppImage.
 
 import json
 import os
+
+# Keep OpenBLAS/OMP from spawning 8+ worker threads that compete with the real-time audio loop
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
 import signal
 import sys
 import traceback

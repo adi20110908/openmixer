@@ -131,6 +131,8 @@ class StateManager:
         self.window_x: Optional[int] = None
         self.window_y: Optional[int] = None
         self.show_sys_monitor: bool = True
+        self.enable_media_deck: bool = True
+        self.enable_app_sessions: bool = True
         self.strips: List[StripState] = []
         self.buses: List[BusState] = []
         self.fx = GlobalFxState()
@@ -170,6 +172,8 @@ class StateManager:
                 "window_x": self.window_x,
                 "window_y": self.window_y,
                 "show_sys_monitor": bool(self.show_sys_monitor),
+                "enable_media_deck": bool(self.enable_media_deck),
+                "enable_app_sessions": bool(self.enable_app_sessions),
                 "strips": [asdict(s) for s in self.strips],
                 "buses": [asdict(b) for b in self.buses],
                 "fx": asdict(self.fx),
@@ -210,6 +214,10 @@ class StateManager:
                         self.window_y = None
                 if "show_sys_monitor" in data:
                     self.show_sys_monitor = bool(data["show_sys_monitor"])
+                if "enable_media_deck" in data:
+                    self.enable_media_deck = bool(data["enable_media_deck"])
+                if "enable_app_sessions" in data:
+                    self.enable_app_sessions = bool(data["enable_app_sessions"])
                 for sd in data.get("strips", []):
                     idx = sd.get("id")
                     if idx is not None and 0 <= idx < TOTAL_STRIPS:

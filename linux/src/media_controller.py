@@ -169,7 +169,7 @@ class SystemMediaController:
         self._lock = threading.Lock()
         self._info = MediaInfo()
         self._prev_tl_state: Optional[tuple] = None
-        self._cmd_queue: "queue.Queue[str]" = queue.Queue()
+        self._cmd_queue: "queue.Queue[Optional[str]]" = queue.Queue()
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._active_bus: Optional[str] = None
@@ -184,10 +184,19 @@ class SystemMediaController:
         self._thread.start()
 
     def stop(self):
+        if not self._running:
+            return
         self._running = False
+        try:
+            self._cmd_queue.put_nowait(None)
+        except Exception:
+            pass
         if self._thread is not None:
             self._thread.join(timeout=1.2)
             self._thread = None
+        with self._lock:
+            self._info = MediaInfo(active=False)
+            self._prev_tl_state = None
 
     def get_info(self) -> MediaInfo:
         with self._lock:
@@ -204,23 +213,28 @@ class SystemMediaController:
             self._cmd_queue.put(cmd)
 
     def _poll_loop(self):
-        last_poll = 0.0
+        self._refresh_state()
         while self._running:
-            did_cmd = False
-            while True:
-                try:
-                    cmd = self._cmd_queue.get_nowait()
-                except queue.Empty:
-                    break
+            with self._lock:
+                is_playing = self._info.playing
+            poll_timeout = 1.0 if is_playing else 2.0
+            try:
+                cmd = self._cmd_queue.get(timeout=poll_timeout)
+            except queue.Empty:
+                cmd = ""
+            if not self._running or cmd is None:
+                break
+            if cmd:
                 self._exec_cmd(cmd)
-                did_cmd = True
-
-            now = time.monotonic()
-            if did_cmd or (now - last_poll >= 0.8):
-                last_poll = now
-                self._refresh_state()
-
-            time.sleep(0.08)
+                while True:
+                    try:
+                        extra = self._cmd_queue.get_nowait()
+                        if extra is None:
+                            return
+                        self._exec_cmd(extra)
+                    except queue.Empty:
+                        break
+            self._refresh_state()
 
     def _exec_cmd(self, cmd: str):
         if self._has_playerctl:

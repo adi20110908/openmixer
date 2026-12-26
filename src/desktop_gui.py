@@ -142,6 +142,8 @@ class DesktopMixerApp:
         self._has_user_dragged = False
         self._tick_after_id: Optional[str] = None
         self._last_sys_mon_draw = 0.0
+        self._last_bus_pk_txt = [""] * TOTAL_BUSES
+        self._is_minimized = False
         self.sys_monitor_widget: Optional[SystemMonitorWidget] = None
 
         monitors = get_all_monitor_work_areas(self.root)
@@ -207,12 +209,13 @@ class DesktopMixerApp:
         self.running = True
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        self.media.start()
+        if getattr(self.state_mgr, "enable_media_deck", True):
+            self.media.start()
         if getattr(self.state_mgr, "show_sys_monitor", True):
             self.sys_mon.start()
-        self._app_poll_thread = threading.Thread(target=self._poll_windows_apps_loop, daemon=True)
+        self._app_poll_thread = threading.Thread(target=self._poll_windows_apps_loop, name="OpenMixer-AppPoll", daemon=True)
         self._app_poll_thread.start()
-        self._tick_after_id = self.root.after(28, self._ui_tick_loop)
+        self._tick_after_id = self.root.after(50, self._ui_tick_loop)
         self._om_active_count = sum(1 for v in detect_openmixer_ports(self.engine.devices_cache).values() if v is not None)
         self._port_rescan_pending = False
         self._port_watch_thread = threading.Thread(target=self._port_watchdog_loop, name="OpenMixer-PortWatch", daemon=True)
@@ -1227,20 +1230,36 @@ class DesktopMixerApp:
     # LIVE WINDOWS PER-APP MIXER
     # =====================================================================
     def _poll_windows_apps_loop(self):
-        import time
         while self.running:
-            for s_idx in (5, 6, 7):
+            if getattr(self.state_mgr, "enable_app_sessions", True) and not self._is_window_minimized():
+                ep_map = {}
+                dev_names = {}
+                for s_idx in (5, 6, 7):
+                    s = self.state_mgr.strips[s_idx]
+                    dn = self.engine.get_device_display_name(s.device_id, s.device_name)
+                    ep_map[s_idx] = dn
+                    dev_names[s_idx] = dn
+                batched = self.app_sessions.get_apps_for_endpoints(ep_map, max_items=4)
+                for s_idx in (5, 6, 7):
+                    if not self.running:
+                        break
+                    apps = batched.get(s_idx, [])
+                    sig = [(a["proc_name"], round(a["volume"], 2), a["mute"]) for a in apps]
+                    if sig != self._last_app_snapshots.get(s_idx):
+                        self._last_app_snapshots[s_idx] = sig
+                        with self._app_lock:
+                            self._pending_app_updates[s_idx] = (apps, dev_names[s_idx])
+            for _ in range(12):  # 3.0s interruptible sleep
                 if not self.running:
-                    break
-                s = self.state_mgr.strips[s_idx]
-                dev_name = self.engine.get_device_display_name(s.device_id, s.device_name)
-                apps = self.app_sessions.get_apps_for_endpoint(dev_name, max_items=4)
-                sig = [(a["proc_name"], round(a["volume"], 2), a["mute"]) for a in apps]
-                if sig != self._last_app_snapshots.get(s_idx):
-                    self._last_app_snapshots[s_idx] = sig
-                    with self._app_lock:
-                        self._pending_app_updates[s_idx] = (apps, dev_name)
-            time.sleep(1.5)
+                    return
+                time.sleep(0.25)
+
+    def _is_window_minimized(self) -> bool:
+        try:
+            st = self.root.state()
+            return st in ("iconic", "withdrawn")
+        except Exception:
+            return False
 
     def _render_virt_apps(self, strip_idx: int, apps: list, dev_name: str):
         box = self.virt_app_containers.get(strip_idx)
@@ -1393,6 +1412,16 @@ class DesktopMixerApp:
             label=f"{sm_mark}Show System Monitor  (CPU · RAM · DISK · GPU · NET)",
             command=self._toggle_sys_monitor,
         )
+        md_mark = "✓ " if getattr(self.state_mgr, "enable_media_deck", True) else "   "
+        menu.add_command(
+            label=f"{md_mark}Live Media Deck  (Spotify / YouTube / SMTC)",
+            command=self._toggle_media_deck,
+        )
+        ap_mark = "✓ " if getattr(self.state_mgr, "enable_app_sessions", True) else "   "
+        menu.add_command(
+            label=f"{ap_mark}Per-App Volume Sliders",
+            command=self._toggle_app_sessions,
+        )
 
         menu.add_separator()
         menu.add_command(label="Special FX Settings (Reverb / Delay)…", command=self._open_special_fx_dialog)
@@ -1537,6 +1566,8 @@ class DesktopMixerApp:
     def _toggle_vban(self):
         fx = self.state_mgr.fx
         fx.vban_enabled = not fx.vban_enabled
+        if not fx.vban_enabled:
+            self.engine.vban.close()
         self.btn_vban.set_state(active=fx.vban_enabled)
         self.state_mgr.save_to_disk()
 
@@ -1822,6 +1853,11 @@ class DesktopMixerApp:
     def _ui_tick_loop(self):
         if not self.running:
             return
+        minimized = self._is_window_minimized()
+        self._is_minimized = minimized
+        if minimized:
+            self._tick_after_id = self.root.after(500, self._ui_tick_loop)
+            return
         try:
             pending = None
             with self._app_lock:
@@ -1849,7 +1885,9 @@ class DesktopMixerApp:
                 )
                 pk = max(pl, pr)
                 pk_txt = "-∞" if pk <= 1e-4 else f"{int(round(20.0 * math.log10(pk)))}"
-                self.bus_refs[b_idx]["lbl_pk"].config(text=pk_txt)
+                if pk_txt != self._last_bus_pk_txt[b_idx]:
+                    self._last_bus_pk_txt[b_idx] = pk_txt
+                    self.bus_refs[b_idx]["lbl_pk"].config(text=pk_txt)
 
             # System Monitor update (~2 Hz UI refresh synced to 1 Hz background poller)
             now_m = time.monotonic()
@@ -1860,8 +1898,9 @@ class DesktopMixerApp:
 
             # Cassette Deck: Auto Live Media (Spotify / YouTube / Opera / Edge) OR Local WAV Tape!
             tape = self.engine.tape
-            m_info = self.media.get_info()
-            show_media = m_info.active and not tape.recording and not tape.playing and not self._force_tape_mode
+            media_on = bool(getattr(self.state_mgr, "enable_media_deck", True))
+            m_info = self.media.get_info() if media_on else None
+            show_media = bool(m_info is not None and m_info.active and not tape.recording and not tape.playing and not self._force_tape_mode)
             if show_media:
                 dur_s = int(m_info.duration_sec)
                 dur_txt = f"{dur_s // 60:02d}:{dur_s % 60:02d}" if dur_s > 0 else "LIVE"
@@ -1892,7 +1931,25 @@ class DesktopMixerApp:
         except Exception:
             pass
         if self.running:
-            self._tick_after_id = self.root.after(28, self._ui_tick_loop)
+            self._tick_after_id = self.root.after(50, self._ui_tick_loop)
+
+    def _toggle_media_deck(self):
+        new_val = not bool(getattr(self.state_mgr, "enable_media_deck", True))
+        self.state_mgr.enable_media_deck = new_val
+        self.state_mgr.save_to_disk()
+        if new_val:
+            self.media.start()
+        else:
+            self.media.stop()
+
+    def _toggle_app_sessions(self):
+        new_val = not bool(getattr(self.state_mgr, "enable_app_sessions", True))
+        self.state_mgr.enable_app_sessions = new_val
+        self.state_mgr.save_to_disk()
+        for s_idx in (5, 6, 7):
+            self._last_app_snapshots[s_idx] = None
+            if not new_val:
+                self._render_virt_apps(s_idx, [], "")
 
     def _toggle_sys_monitor(self):
         new_val = not bool(getattr(self.state_mgr, "show_sys_monitor", True))
@@ -1922,9 +1979,11 @@ class DesktopMixerApp:
             self._restart_engine()
 
     def _port_watchdog_loop(self):
-        """Continuously watches PnP & USB/IP bridge ports so late cold-boot or manual launches recover 6/6 automatically."""
+        """Continuously watches PnP & SharedMemory bridge ports so late cold-boot recovers 6/6 with minimal polling."""
         while self.running:
-            sleep_sec = 3.0 if self._om_active_count < 6 else 12.0
+            bridge_n = bin(int(self.engine.bridge.attached_mask) & 0x3F).count("1")
+            healthy = (self._om_active_count == 6 and bridge_n == 6)
+            sleep_sec = 45.0 if healthy else (3.0 if self._om_active_count < 6 else 12.0)
             for _ in range(int(sleep_sec * 2)):
                 if not self.running:
                     return
@@ -1932,9 +1991,11 @@ class DesktopMixerApp:
             if not self.running:
                 return
             try:
-                ok_n, _, _ = check_pnp_6_ports()
                 bridge_n = bin(int(self.engine.bridge.attached_mask) & 0x3F).count("1")
                 cur_n = self._om_active_count
+                if cur_n == 6 and bridge_n == 6:
+                    continue
+                ok_n, _, _ = check_pnp_6_ports()
                 should_rescan = (ok_n != cur_n) or (cur_n < 6 and bridge_n > cur_n)
                 if should_rescan and not self._port_rescan_pending and self.running:
                     self._port_rescan_pending = True
@@ -1953,6 +2014,7 @@ class DesktopMixerApp:
         self._restart_engine()
 
     def _restart_engine(self):
+        self.app_sessions.invalidate_cache()
         self.engine.restart()
         self._auto_bind_openmixer_ports(force_virtual_rebind=False)
         self._refresh_reboot_flag()

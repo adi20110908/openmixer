@@ -861,6 +861,7 @@ class AudioEngine:
         self.out_streams: Dict[int, Any] = {}
         self.strip_status: List[Tuple[str, str]] = [("disconnected", "")] * TOTAL_STRIPS
         self.bus_status: List[Tuple[str, str]] = [("disconnected", "")] * TOTAL_BUSES
+        self._zero_block = np.zeros((self.block_size, 2), dtype=np.float32)
 
         self.strip_ring_buffers = [FastRingBuffer(32768, 2, target_fill=1440) for _ in range(TOTAL_STRIPS)]
         self.bus_ring_buffers = [FastRingBuffer(32768, 2, target_fill=1440) for _ in range(TOTAL_BUSES)]
@@ -1254,9 +1255,28 @@ class AudioEngine:
                     pass
             self.out_streams.clear()
 
+    def _boost_rt_priority(self):
+        try:
+            os.nice(-10)
+        except Exception:
+            pass
+        try:
+            # Best-effort POSIX SCHED_RR (2) priority 10 for Linux audio thread
+            libpthread = ctypes.CDLL("libpthread.so.0")
+            class _SchedParam(ctypes.Structure):
+                _fields_ = [("sched_priority", ctypes.c_int)]
+            param = _SchedParam(10)
+            libpthread.pthread_self.restype = ctypes.c_ulong
+            tid = libpthread.pthread_self()
+            libpthread.pthread_setschedparam(ctypes.c_ulong(tid), 2, ctypes.byref(param))
+        except Exception:
+            pass
+
     def _mix_loop(self):
+        self._boost_rt_priority()
         block_sec = float(self.block_size) / self.sample_rate
         bus_accum = [np.zeros((self.block_size, 2), dtype=np.float32) for _ in range(TOTAL_BUSES)]
+        bus_has_audio = [False] * TOTAL_BUSES
         reverb_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
         delay_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
         ext1_send_sum = np.zeros((self.block_size, 2), dtype=np.float32)
@@ -1268,8 +1288,18 @@ class AudioEngine:
             fx = self.state_mgr.fx
             any_solo = any(s.solo for s in self.state_mgr.strips)
 
+            # Close VBAN UDP socket immediately when disabled
+            if not fx.vban_enabled and self.vban.sock is not None:
+                self.vban.close()
+
             for ba in bus_accum:
                 ba.fill(0.0)
+            for bi in range(TOTAL_BUSES):
+                bus_has_audio[bi] = False
+            has_rev_send = False
+            has_del_send = False
+            has_ext1_send = False
+            has_ext2_send = False
             reverb_send_sum.fill(0.0)
             delay_send_sum.fill(0.0)
             ext1_send_sum.fill(0.0)
@@ -1280,11 +1310,19 @@ class AudioEngine:
                 if sid not in self.in_streams:
                     self.strip_peaks[sid][0] *= self.decay_factor
                     self.strip_peaks[sid][1] *= self.decay_factor
-                    self.strip_rms[sid][0] *= self.decay_factor
-                    self.strip_rms[sid][1] *= self.decay_factor
                     continue
 
                 raw = self.strip_ring_buffers[sid].read(self.block_size)
+                raw_peak = float(np.max(np.abs(raw)))
+                if raw_peak < 1e-6 and self.gate_gains[sid] in (0.0, 1.0) and self.denoise_gains[sid] == 1.0 and self.comp_envs[sid] < -80.0:
+                    self.strip_peaks[sid][0] *= self.decay_factor
+                    self.strip_peaks[sid][1] *= self.decay_factor
+                    self.strip_clip_timers[sid][0] = max(0, self.strip_clip_timers[sid][0] - 1)
+                    self.strip_clip_timers[sid][1] = max(0, self.strip_clip_timers[sid][1] - 1)
+                    self.strip_clips[sid][0] = self.strip_clip_timers[sid][0] > 0
+                    self.strip_clips[sid][1] = self.strip_clip_timers[sid][1] > 0
+                    continue
+
                 pre_fader, post_fader = self._process_strip(raw, s)
 
                 self._update_meter(
@@ -1302,81 +1340,104 @@ class AudioEngine:
                     fx_src = post_fader if s.fx_post else pre_fader
                     if s.reverb_send > 0.05:
                         reverb_send_sum += fx_src * (s.reverb_send / 10.0)
+                        has_rev_send = True
                     if s.delay_send > 0.05:
                         delay_send_sum += fx_src * (s.delay_send / 10.0)
+                        has_del_send = True
                     ext_src = post_fader if s.ext_fx_post else pre_fader
                     if s.ext_fx1_send > 0.05:
                         ext1_send_sum += ext_src * (s.ext_fx1_send / 10.0)
+                        has_ext1_send = True
                     if s.ext_fx2_send > 0.05:
                         ext2_send_sum += ext_src * (s.ext_fx2_send / 10.0)
+                        has_ext2_send = True
 
                 for b_id, routed in enumerate(s.routing):
                     if routed:
                         bus_accum[b_id] += post_fader
+                        bus_has_audio[b_id] = True
 
             tape_chunk = self.tape.read_play_block(self.block_size)
             if tape_chunk is not None:
                 for b_id, routed in enumerate(fx.recorder_routing):
                     if routed:
                         bus_accum[b_id] += tape_chunk
+                        bus_has_audio[b_id] = True
 
-            reverb_wet = self.reverb.process(reverb_send_sum, fx.reverb_room, fx.reverb_damp) if fx.reverb_on else None
-            delay_wet = self.delay.process(delay_send_sum, fx.delay_ms, fx.delay_feedback) if fx.delay_on else None
-            ext1_wet = self.ext_fx1_delay.process(ext1_send_sum, 18.0, 0.25) if np.any(ext1_send_sum) else None
-            ext2_wet = (np.tanh(ext2_send_sum * 2.4) * 0.55) if np.any(ext2_send_sum) else None
+            reverb_wet = self.reverb.process(reverb_send_sum, fx.reverb_room, fx.reverb_damp) if (fx.reverb_on and has_rev_send) else None
+            delay_wet = self.delay.process(delay_send_sum, fx.delay_ms, fx.delay_feedback) if (fx.delay_on and has_del_send) else None
+            ext1_wet = self.ext_fx1_delay.process(ext1_send_sum, 18.0, 0.25) if has_ext1_send else None
+            ext2_wet = (np.tanh(ext2_send_sum * 2.4) * 0.55) if has_ext2_send else None
 
             for b in self.state_mgr.buses:
                 bid = b.id
                 bus_data = bus_accum[bid]
+                active = bus_has_audio[bid]
 
                 if reverb_wet is not None and b.reverb_ret > 0.05:
                     bus_data += reverb_wet * (b.reverb_ret / 10.0)
+                    active = True
                 if delay_wet is not None and b.delay_ret > 0.05:
                     bus_data += delay_wet * (b.delay_ret / 10.0)
+                    active = True
                 if ext1_wet is not None and b.ext_ret1 > 0.05:
                     bus_data += ext1_wet * (b.ext_ret1 / 10.0)
+                    active = True
                 if ext2_wet is not None and b.ext_ret2 > 0.05:
                     bus_data += ext2_wet * (b.ext_ret2 / 10.0)
+                    active = True
 
-                if b.mute:
-                    bus_data.fill(0.0)
-                else:
-                    mode = b.channel_mode_idx
-                    if mode == 1:
-                        m = (bus_data[:, 0] + bus_data[:, 1]) * 0.5
-                        bus_data[:, 0] = bus_data[:, 0] * 0.7 + m * 0.3
-                        bus_data[:, 1] = bus_data[:, 1] * 0.7 + m * 0.3
-                    elif mode in (2, 3):
-                        m = (bus_data[:, 0] + bus_data[:, 1]) * 0.5
-                        bus_data[:, 0] = m
-                        bus_data[:, 1] = m
-                    elif mode == 4:
-                        bus_data = bus_data[:, ::-1].copy()
+                if b.mute or not active:
+                    self.bus_peaks[bid][0] *= self.decay_factor
+                    self.bus_peaks[bid][1] *= self.decay_factor
+                    self.bus_clip_timers[bid][0] = max(0, self.bus_clip_timers[bid][0] - 1)
+                    self.bus_clip_timers[bid][1] = max(0, self.bus_clip_timers[bid][1] - 1)
+                    self.bus_clips[bid][0] = self.bus_clip_timers[bid][0] > 0
+                    self.bus_clips[bid][1] = self.bus_clip_timers[bid][1] > 0
+                    if self.tape.recording and bid == fx.recorder_source_bus:
+                        self.tape.write_record_block(self._zero_block)
+                    if fx.vban_enabled and bid == fx.vban_source_bus:
+                        self.vban.send_block(self._zero_block, fx.vban_ip, fx.vban_port, fx.vban_stream_name)
+                    if bid in self.out_streams:
+                        self.bus_ring_buffers[bid].write(self._zero_block)
+                    continue
 
-                    if b.mono:
-                        m = (bus_data[:, 0] + bus_data[:, 1]) * 0.5
-                        bus_data[:, 0] = m
-                        bus_data[:, 1] = m
+                mode = b.channel_mode_idx
+                if mode == 1:
+                    m = (bus_data[:, 0] + bus_data[:, 1]) * 0.5
+                    bus_data[:, 0] = bus_data[:, 0] * 0.7 + m * 0.3
+                    bus_data[:, 1] = bus_data[:, 1] * 0.7 + m * 0.3
+                elif mode in (2, 3):
+                    m = (bus_data[:, 0] + bus_data[:, 1]) * 0.5
+                    bus_data[:, 0] = m
+                    bus_data[:, 1] = m
+                elif mode == 4:
+                    bus_data = bus_data[:, ::-1].copy()
 
-                    if b.eq_enabled:
-                        for band_i in range(6):
-                            flt = self.bus_eq6[bid][band_i]
-                            flt.update(self.sample_rate, b.eq_bands[band_i])
-                            if flt.active:
-                                bus_data = flt.process(bus_data)
+                if b.mono:
+                    m = (bus_data[:, 0] + bus_data[:, 1]) * 0.5
+                    bus_data[:, 0] = m
+                    bus_data[:, 1] = m
 
-                    lin = 10.0 ** (b.gain_db / 20.0) if b.gain_db > -59.5 else 0.0
-                    prev_lin = self._prev_bus_gains[bid]
-                    if abs(lin - prev_lin) > 1e-4:
-                        ramp = np.linspace(prev_lin, lin, len(bus_data), dtype=np.float32)[:, np.newaxis]
-                        bus_data *= ramp
-                    elif abs(lin - 1.0) > 1e-5:
-                        bus_data *= lin
-                    self._prev_bus_gains[bid] = lin
+                if b.eq_enabled:
+                    for band_i in range(6):
+                        flt = self.bus_eq6[bid][band_i]
+                        flt.update(self.sample_rate, b.eq_bands[band_i])
+                        if flt.active:
+                            bus_data = flt.process(bus_data)
 
-                    if b.limiter_enabled:
-                        ceil = 10.0 ** (b.limiter_ceiling_db / 20.0)
-                        bus_data = np.clip(bus_data, -ceil, ceil)
+                lin = 10.0 ** (b.gain_db / 20.0) if b.gain_db > -59.5 else 0.0
+                prev_lin = self._prev_bus_gains[bid]
+                if abs(lin - prev_lin) > 1e-4:
+                    ramp = np.linspace(prev_lin, lin, len(bus_data), dtype=np.float32)[:, np.newaxis]
+                    bus_data *= ramp
+                elif abs(lin - 1.0) > 1e-5:
+                    bus_data *= lin
+                self._prev_bus_gains[bid] = lin
+
+                if b.limiter_enabled:
+                    ceil = 10.0 ** (b.limiter_ceiling_db / 20.0)
+                    bus_data = np.clip(bus_data, -ceil, ceil)
 
                 self._update_meter(
                     bus_data,
@@ -1552,10 +1613,8 @@ class AudioEngine:
         peak_pair[0] = max_l if max_l >= peak_pair[0] else peak_pair[0] * self.decay_factor
         peak_pair[1] = max_r if max_r >= peak_pair[1] else peak_pair[1] * self.decay_factor
 
-        rms_l = float(np.sqrt(np.mean(block[:, 0] ** 2)))
-        rms_r = float(np.sqrt(np.mean(block[:, 1] ** 2)))
-        rms_pair[0] = rms_l + 0.85 * (rms_pair[0] - rms_l)
-        rms_pair[1] = rms_r + 0.85 * (rms_pair[1] - rms_r)
+        # Unused RMS np.sqrt(np.mean(x**2)) removed to cut CPU overhead
+        _ = rms_pair
 
         hold = int(1.5 * self.sample_rate / self.block_size)
         clip_timer_pair[0] = hold if max_l >= 0.985 else max(0, clip_timer_pair[0] - 1)

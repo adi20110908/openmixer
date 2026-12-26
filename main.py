@@ -5,6 +5,13 @@ Launches the real-time WASAPI/Loopback audio engine and fixed desktop mixer wind
 
 import sys
 import os
+
+# Keep OpenBLAS/OMP from spawning 8+ worker threads that compete with the real-time audio loop
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
 import traceback
 import tkinter as tk
 from tkinter import messagebox
